@@ -84,23 +84,58 @@ Creates:
 ## Step 4: Setup KMS
 
 ```bash
-# Development (pool-wide decrypt, no image pin):
-ephemeralml gcp setup-kms --project my-project --allow-broad-binding
-
-# Production (pin KMS decrypt to a specific container image):
+# Production (KMS decrypt only for one container image):
 ephemeralml gcp setup-kms --project my-project --image-digest sha256:YOUR_DIGEST
 
+# Development (any container image that passes the provider condition):
+ephemeralml gcp setup-kms --project my-project --allow-broad-binding
+
 # Script fallback:
-# bash scripts/gcp/setup_kms.sh PROJECT REGION --allow-broad-binding
+# bash scripts/gcp/setup_kms.sh PROJECT REGION sha256:YOUR_DIGEST
 ```
 
 One of `--image-digest` or `--allow-broad-binding` is required. The CLI validates this
-before invoking the script.
+before invoking the script, and the script rejects a digest that is not `sha256:<64 hex>`.
 
-Creates:
+Creates or updates:
 - Cloud KMS key ring and crypto key
-- Workload Identity Pool and Provider
-- IAM binding: WIP → KMS decrypter role
+- Workload Identity Pool and OIDC provider. The provider accepts only attestation
+  tokens from the **production** Confidential Space image, with hardware debug
+  disabled, issued in this project:
+
+  ```
+  assertion.swname == 'CONFIDENTIAL_SPACE'
+  && 'STABLE' in assertion.submods.confidential_space.support_attributes
+  && assertion.dbgstat == 'disabled-since-boot'
+  && assertion.submods.gce.project_id == '<PROJECT>'
+  ```
+
+  Tokens from the debug image (`confidential-space-debug`) are rejected at the token
+  exchange, so a workload on the debug image cannot obtain the model key.
+- Decrypt permission on the key:
+  - with `--image-digest`: only for
+    `principalSet://iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/attribute.image_digest/<DIGEST>`;
+  - with `--allow-broad-binding`: for the whole pool, i.e. any container image that
+    passes the provider condition. Development only; do not use it on a key that
+    protects anything but public test models.
+- Data Access (`DATA_READ`) audit logs for Cloud KMS on the project. Google keeps
+  them off by default; without them decrypt calls are not recorded anywhere. Set
+  `EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true` if audit logging is managed centrally.
+
+The script ends with a check of the resulting state (provider condition, decrypt
+bindings, audit logs) and exits non-zero if it does not match. Decrypt permissions
+held by any other principal are reported as warnings.
+
+**Upgrading an existing setup.** Re-running the script applies the condition to the
+existing provider and, when a digest is given, removes the pool-wide decrypt binding
+that earlier versions left on the key. Earlier versions tried to pin the image with
+the IAM condition `attribute.image_digest == '<digest>'`; Cloud IAM rejects that
+expression and the error was suppressed, so those setups have no image pin and grant
+decrypt to the whole pool. Re-run with `--image-digest` to fix them.
+
+**Known limit.** The `STABLE` support attribute has been checked on the CPU
+production image only. Confirm that the Confidential Space image used for GPU
+workloads carries it before running GPU deployments against this provider.
 
 **Auto-chain**: After successful setup, the CLI automatically persists KMS outputs to
 `.env.gcp` so downstream commands (`package-model`, `deploy`, `verify`) pick them up
@@ -269,13 +304,16 @@ For production deployments, verify each layer of data destruction:
 | DEK | Automatic (`Zeroizing<Vec<u8>>`) | Included in legacy cleanup-event receipt metadata |
 | Inference buffers | Best-effort owned-buffer cleanup where ownership permits; request bytes are not independently proven erased | Included in legacy cleanup-event receipt metadata when emitted; not AIR v1 proof |
 | CVM termination | Run `teardown.sh` | `gcloud compute instances list` shows no instance |
-| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh |
+| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh; the KMS provider condition rejects tokens from the debug image |
 | Cloud Logging | Production deployments should avoid plaintext/debug logging; do not rely on logs as a data-deletion boundary | Verify Cloud Logging sinks and container stdout/stderr do not contain prompts, outputs, keys, or PHI |
 | GCS artifacts | Delete after deployment if model rotation is not needed | `gsutil rm -r gs://BUCKET/models/` |
 
 **Important**: Always use the production Confidential Space image (`confidential-space`),
 not the debug image (`confidential-space-debug`). The debug image enables SSH and Cloud
-Logging of container output, which may expose inference data.
+Logging of container output, which may expose inference data. With the provider
+condition set by `setup_kms.sh`, a workload on the debug image cannot obtain the model
+key; deploying on the debug image for troubleshooting therefore needs a separate test
+key and model.
 
 The legacy `destroy_evidence` field is useful for reporting cleanup actions, but it is
 not cryptographic proof of deletion and is not part of frozen AIR v1.

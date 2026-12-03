@@ -1,21 +1,40 @@
 #!/usr/bin/env bash
-# setup_kms.sh — Create GCP infrastructure for attestation-bound model release.
+# setup_kms.sh — Create or update GCP infrastructure for attestation-bound model release.
 #
-# Creates:
+# Creates or updates:
 #   - KMS keyring + symmetric key for model DEK wrapping
-#   - Workload Identity Pool + OIDC provider for TDX attestation
-#   - IAM binding: WIP principals → cloudkms.cryptoKeyDecrypter
+#   - Workload Identity Pool + OIDC provider for Confidential Space attestation.
+#     The provider accepts only tokens from the production Confidential Space
+#     image (swname CONFIDENTIAL_SPACE with the STABLE support attribute), with
+#     hardware debug disabled since boot, issued in this project. Tokens from the
+#     Confidential Space debug image are rejected.
+#   - Decrypt permission on the key:
+#       IMAGE_DIGEST            -> only principalSet://.../attribute.image_digest/<digest>
+#       --allow-broad-binding   -> every workload that passes the provider condition,
+#                                  any container image (development only)
+#   - Data Access (DATA_READ) audit logs for Cloud KMS in the project, so that
+#     decrypt calls are recorded. Google keeps them off by default.
 #   - GCS bucket for encrypted models
+# Then it checks the resulting state and exits non-zero if a check fails.
 #
 # Usage:
-#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] [IMAGE_DIGEST]
+#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] (IMAGE_DIGEST | --allow-broad-binding)
 #
-# Defaults: PROJECT_ID=$GOOGLE_CLOUD_PROJECT or "ephemeralml", REGION="us-central1"
+# Defaults: PROJECT_ID=$EPHEMERALML_GCP_PROJECT, $GOOGLE_CLOUD_PROJECT or "ephemeralml";
+# REGION="us-central1".
 #
-# IMAGE_DIGEST (required by default): KMS decrypt is restricted to workloads whose
-# container image matches this digest (e.g., "sha256:abc123...").
-# Pass "--allow-broad-binding" as the third argument to skip this requirement
-# in development (grants pool-wide decrypt with no image condition).
+# Re-running on an existing project migrates it: the existing provider gets the
+# condition, and, when IMAGE_DIGEST is given, the pool-wide decrypt binding left
+# by earlier versions of this script is removed.
+#
+# Earlier versions tried to pin the image with the IAM condition
+# `attribute.image_digest == '<digest>'`. Cloud IAM rejects that expression
+# ("undeclared reference to 'attribute.image_digest'") and the error was
+# suppressed, so no image pin was ever created.
+#
+# Set EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true if audit logging is managed
+# centrally; the final check then only warns when DATA_READ is not enabled
+# on the project.
 
 set -euo pipefail
 
@@ -30,12 +49,21 @@ PROJECT="${1:-${EPHEMERALML_GCP_PROJECT:-${GOOGLE_CLOUD_PROJECT:-ephemeralml}}}"
 REGION="${2:-us-central1}"
 THIRD_ARG="${3:-}"
 IMAGE_DIGEST=""
-ALLOW_BROAD_BINDING=false
 if [[ "${THIRD_ARG}" == "--allow-broad-binding" ]]; then
-    ALLOW_BROAD_BINDING=true
-else
+    :   # development: decrypt for every workload that passes the provider condition
+elif [[ -n "${THIRD_ARG}" ]]; then
     IMAGE_DIGEST="${THIRD_ARG}"
+    if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo "ERROR: IMAGE_DIGEST must be sha256:<64 lowercase hex chars>, got '${IMAGE_DIGEST}'." >&2
+        exit 1
+    fi
+else
+    echo "ERROR: IMAGE_DIGEST is required for the KMS IAM binding." >&2
+    echo "       Usage: bash scripts/gcp/setup_kms.sh PROJECT REGION sha256:DIGEST" >&2
+    echo "       For development, pass --allow-broad-binding instead of a digest." >&2
+    exit 1
 fi
+SKIP_AUDIT_LOG_SETUP="${EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP:-false}"
 
 KEYRING="ephemeralml"
 KEY="model-dek"
@@ -43,6 +71,14 @@ POOL="ephemeralml-pool"
 PROVIDER="ephemeralml-tdx"
 BUCKET="ephemeralml-models-${PROJECT}"
 ISSUER="https://confidentialcomputing.googleapis.com"
+DECRYPT_ROLE="roles/cloudkms.cryptoKeyDecrypter"
+ATTRIBUTE_MAPPING="google.subject=assertion.sub,attribute.image_digest=assertion.submods.container.image_digest,attribute.gpu_cc_mode=assertion.submods.nvidia_gpu.cc_mode"
+# The debug image carries no STABLE support attribute and reports dbgstat "enabled";
+# the production image reports STABLE and "disabled-since-boot".
+ATTRIBUTE_CONDITION="assertion.swname == 'CONFIDENTIAL_SPACE' && 'STABLE' in assertion.submods.confidential_space.support_attributes && assertion.dbgstat == 'disabled-since-boot' && assertion.submods.gce.project_id == '${PROJECT}'"
+
+# Never wait for an interactive prompt.
+gc() { CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud "$@"; }
 
 echo "=== EphemeralML KMS + WIP Setup ==="
 echo "  Project:  ${PROJECT}"
@@ -52,119 +88,230 @@ echo "  Key:      ${KEY}"
 echo "  Pool:     ${POOL}"
 echo "  Provider: ${PROVIDER}"
 echo "  Bucket:   ${BUCKET}"
+if [[ -n "${IMAGE_DIGEST}" ]]; then
+    echo "  Decrypt:  container image ${IMAGE_DIGEST} only"
+else
+    echo "  Decrypt:  any container image (--allow-broad-binding, development only)"
+fi
 echo ""
 
 if ! gcp_require_project_access "${PROJECT}" "non-interactive gcloud access"; then
     exit 1
 fi
+PROJECT_NUMBER="$(gc projects describe "${PROJECT}" --format='value(projectNumber)')"
+WIP_AUDIENCE="//iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}"
+POOL_PRINCIPALS="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}"
+POOL_WIDE_MEMBER="${POOL_PRINCIPALS}/*"
+KMS_KEY_RESOURCE="projects/${PROJECT}/locations/${REGION}/keyRings/${KEYRING}/cryptoKeys/${KEY}"
+
+decrypt_members() {
+    gc kms keys get-iam-policy "${KEY}" \
+        --project="${PROJECT}" --location="${REGION}" --keyring="${KEYRING}" \
+        --flatten="bindings[].members" \
+        --filter="bindings.role=${DECRYPT_ROLE}" \
+        --format="value(bindings.members)"
+}
 
 # 1. KMS keyring + symmetric key
-echo "[1/5] Creating KMS keyring and key..."
-gcloud kms keyrings create "${KEYRING}" \
-    --project="${PROJECT}" \
-    --location="${REGION}" \
-    2>/dev/null || echo "  Keyring already exists"
-
-gcloud kms keys create "${KEY}" \
-    --project="${PROJECT}" \
-    --location="${REGION}" \
-    --keyring="${KEYRING}" \
-    --purpose=encryption \
-    2>/dev/null || echo "  Key already exists"
-
-KMS_KEY_RESOURCE="projects/${PROJECT}/locations/${REGION}/keyRings/${KEYRING}/cryptoKeys/${KEY}"
+echo "[1/6] KMS keyring and key..."
+if gc kms keyrings describe "${KEYRING}" --project="${PROJECT}" --location="${REGION}" >/dev/null 2>&1; then
+    echo "  Keyring exists"
+else
+    gc kms keyrings create "${KEYRING}" --project="${PROJECT}" --location="${REGION}"
+fi
+if gc kms keys describe "${KEY}" --project="${PROJECT}" --location="${REGION}" --keyring="${KEYRING}" >/dev/null 2>&1; then
+    echo "  Key exists"
+else
+    gc kms keys create "${KEY}" --project="${PROJECT}" --location="${REGION}" \
+        --keyring="${KEYRING}" --purpose=encryption
+fi
 echo "  KMS key: ${KMS_KEY_RESOURCE}"
 
 # 2. Workload Identity Pool
-echo "[2/5] Creating Workload Identity Pool..."
-PROJECT_NUMBER=$(gcloud projects describe "${PROJECT}" --format='value(projectNumber)')
+echo "[2/6] Workload Identity Pool..."
+POOL_STATE="$(gc iam workload-identity-pools describe "${POOL}" --project="${PROJECT}" \
+    --location=global --format='value(state)' 2>/dev/null || true)"
+case "${POOL_STATE}" in
+    ACTIVE)
+        echo "  Pool exists" ;;
+    DELETED)
+        gc iam workload-identity-pools undelete "${POOL}" --project="${PROJECT}" --location=global ;;
+    "")
+        gc iam workload-identity-pools create "${POOL}" --project="${PROJECT}" --location=global \
+            --display-name="EphemeralML TDX Attestation Pool" ;;
+    *)
+        echo "ERROR: unexpected state '${POOL_STATE}' of pool ${POOL}." >&2
+        exit 1 ;;
+esac
 
-gcloud iam workload-identity-pools create "${POOL}" \
-    --project="${PROJECT}" \
-    --location="global" \
-    --display-name="EphemeralML TDX Attestation Pool" \
-    2>/dev/null || echo "  Pool already exists"
-
-# 3. OIDC Provider (Confidential Computing attestation)
-echo "[3/5] Creating OIDC provider for TDX attestation..."
-
-# Compute WIP_AUDIENCE first — the provider must accept tokens with this audience.
-# CsKmsClient requests Launcher tokens with aud=WIP_AUDIENCE, so --allowed-audiences must match.
-WIP_AUDIENCE="//iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/providers/${PROVIDER}"
-
-CREATE_OUTPUT=$(gcloud iam workload-identity-pools providers create-oidc "${PROVIDER}" \
-    --project="${PROJECT}" \
-    --location="global" \
-    --workload-identity-pool="${POOL}" \
-    --issuer-uri="${ISSUER}" \
-    --allowed-audiences="${WIP_AUDIENCE}" \
-    --attribute-mapping="google.subject=assertion.sub,attribute.image_digest=assertion.submods.container.image_digest,attribute.gpu_cc_mode=assertion.submods.nvidia_gpu.cc_mode" \
-    2>&1) || {
-    if echo "${CREATE_OUTPUT}" | grep -qi "already exists"; then
-        echo "  Provider already exists — updating allowed-audiences..."
-        gcloud iam workload-identity-pools providers update-oidc "${PROVIDER}" \
-            --project="${PROJECT}" \
-            --location="global" \
-            --workload-identity-pool="${POOL}" \
-            --allowed-audiences="${WIP_AUDIENCE}" \
-            2>&1 || {
-            echo "ERROR: Failed to update WIP provider allowed-audiences."
-            echo "  Output: ${CREATE_OUTPUT}"
-            exit 1
-        }
-    else
-        echo "ERROR: Failed to create WIP OIDC provider."
-        echo "  Output: ${CREATE_OUTPUT}"
-        exit 1
-    fi
-}
-
+# 3. OIDC provider: Confidential Space production image only
+echo "[3/6] OIDC provider for Confidential Space (production image only)..."
+PROVIDER_FLAGS=(
+    --issuer-uri="${ISSUER}"
+    --allowed-audiences="${WIP_AUDIENCE}"
+    --attribute-mapping="${ATTRIBUTE_MAPPING}"
+    --attribute-condition="${ATTRIBUTE_CONDITION}"
+)
+PROVIDER_STATE="$(gc iam workload-identity-pools providers describe "${PROVIDER}" \
+    --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
+    --format='value(state)' 2>/dev/null || true)"
+case "${PROVIDER_STATE}" in
+    ACTIVE)
+        echo "  Provider exists — applying the current issuer, audience, mapping and condition"
+        gc iam workload-identity-pools providers update-oidc "${PROVIDER}" \
+            --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
+            "${PROVIDER_FLAGS[@]}" ;;
+    DELETED)
+        gc iam workload-identity-pools providers undelete "${PROVIDER}" \
+            --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}"
+        gc iam workload-identity-pools providers update-oidc "${PROVIDER}" \
+            --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
+            "${PROVIDER_FLAGS[@]}" ;;
+    "")
+        gc iam workload-identity-pools providers create-oidc "${PROVIDER}" \
+            --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
+            "${PROVIDER_FLAGS[@]}" ;;
+    *)
+        echo "ERROR: unexpected state '${PROVIDER_STATE}' of provider ${PROVIDER}." >&2
+        exit 1 ;;
+esac
 echo "  WIP audience: ${WIP_AUDIENCE}"
-echo "  Attribute mappings:"
-echo "    attribute.image_digest  = assertion.submods.container.image_digest"
-echo "    attribute.gpu_cc_mode   = assertion.submods.nvidia_gpu.cc_mode"
-echo ""
-echo "  To also gate KMS key release on GPU CC mode (recommended for GPU deployments),"
-echo "  add gpu_cc_mode to the attribute condition on the IAM binding."
+echo "  Attribute condition: ${ATTRIBUTE_CONDITION}"
 
-# 4. IAM: WIP principals → KMS decrypter
-echo "[4/5] Granting KMS decrypt permission to WIP principals..."
-MEMBER="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/*"
-
+# 4. Decrypt permission on the key
+echo "[4/6] Decrypt permission on the model key..."
 if [[ -n "${IMAGE_DIGEST}" ]]; then
-    echo "  Binding with image_digest condition: ${IMAGE_DIGEST}"
-    gcloud kms keys add-iam-policy-binding "${KEY}" \
-        --project="${PROJECT}" \
-        --location="${REGION}" \
-        --keyring="${KEYRING}" \
-        --member="${MEMBER}" \
-        --role="roles/cloudkms.cryptoKeyDecrypter" \
-        --condition="expression=attribute.image_digest == '${IMAGE_DIGEST}',title=ephemeralml-image-pin,description=Only allow decrypt for the pinned container image" \
-        2>/dev/null || echo "  Binding already exists"
-elif $ALLOW_BROAD_BINDING; then
-    echo "  WARNING: --allow-broad-binding set. KMS decrypt granted to ALL workloads in the pool."
-    echo "           This is unsafe for production. Re-run with IMAGE_DIGEST to restrict access."
-    gcloud kms keys add-iam-policy-binding "${KEY}" \
-        --project="${PROJECT}" \
-        --location="${REGION}" \
-        --keyring="${KEYRING}" \
-        --member="${MEMBER}" \
-        --role="roles/cloudkms.cryptoKeyDecrypter" \
-        2>/dev/null || echo "  Binding already exists"
+    IMAGE_MEMBER="${POOL_PRINCIPALS}/attribute.image_digest/${IMAGE_DIGEST}"
+    gc kms keys add-iam-policy-binding "${KEY}" \
+        --project="${PROJECT}" --location="${REGION}" --keyring="${KEYRING}" \
+        --member="${IMAGE_MEMBER}" --role="${DECRYPT_ROLE}" >/dev/null
+    echo "  Granted to: ${IMAGE_MEMBER}"
+    if decrypt_members | grep -Fxq "${POOL_WIDE_MEMBER}"; then
+        echo "  Removing the pool-wide decrypt binding left by an earlier setup: ${POOL_WIDE_MEMBER}"
+        gc kms keys remove-iam-policy-binding "${KEY}" \
+            --project="${PROJECT}" --location="${REGION}" --keyring="${KEYRING}" \
+            --member="${POOL_WIDE_MEMBER}" --role="${DECRYPT_ROLE}" >/dev/null
+    fi
 else
-    echo "  ERROR: IMAGE_DIGEST is required for KMS IAM binding."
-    echo "         Usage: bash scripts/gcp/setup_kms.sh PROJECT REGION sha256:DIGEST"
-    echo "         For development, pass --allow-broad-binding instead of a digest."
-    exit 1
+    echo "  WARNING: --allow-broad-binding — decrypt for every container image that runs on the"
+    echo "           production Confidential Space image in this project. Development only;"
+    echo "           do not use on a key that protects anything but public test models."
+    gc kms keys add-iam-policy-binding "${KEY}" \
+        --project="${PROJECT}" --location="${REGION}" --keyring="${KEYRING}" \
+        --member="${POOL_WIDE_MEMBER}" --role="${DECRYPT_ROLE}" >/dev/null
+    echo "  Granted to: ${POOL_WIDE_MEMBER}"
 fi
 
-# 5. GCS bucket
-echo "[5/5] Creating GCS bucket..."
-gcloud storage buckets create "gs://${BUCKET}" \
-    --project="${PROJECT}" \
-    --location="${REGION}" \
-    --uniform-bucket-level-access \
-    2>/dev/null || echo "  Bucket already exists"
+# 5. Data Access audit logs for Cloud KMS
+echo "[5/6] Cloud KMS Data Access (DATA_READ) audit logs..."
+POLICY_DIR="$(mktemp -d)"
+trap 'rm -rf "${POLICY_DIR}"' EXIT
+
+kms_data_read_enabled() {
+    gc projects get-iam-policy "${PROJECT}" --format=json > "${POLICY_DIR}/check.json"
+    python3 - "${POLICY_DIR}/check.json" <<'PY'
+import json, sys
+policy = json.load(open(sys.argv[1]))
+for config in policy.get("auditConfigs", []):
+    if config.get("service") in ("cloudkms.googleapis.com", "allServices"):
+        if any(c.get("logType") == "DATA_READ" for c in config.get("auditLogConfigs", [])):
+            sys.exit(0)
+sys.exit(1)
+PY
+}
+
+if kms_data_read_enabled; then
+    echo "  Already enabled"
+elif [[ "${SKIP_AUDIT_LOG_SETUP}" == "true" ]]; then
+    echo "  Skipped (EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true)"
+else
+    gc projects get-iam-policy "${PROJECT}" --format=json > "${POLICY_DIR}/policy.json"
+    # Only auditConfigs changes; bindings and etag are carried over unchanged, and
+    # the etag makes the update fail instead of overwriting a concurrent change.
+    python3 - "${POLICY_DIR}/policy.json" "${POLICY_DIR}/policy.new.json" <<'PY'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+policy = json.load(open(src))
+before = json.dumps(policy.get("bindings", []), sort_keys=True)
+configs = policy.setdefault("auditConfigs", [])
+entry = next((c for c in configs if c.get("service") == "cloudkms.googleapis.com"), None)
+if entry is None:
+    entry = {"service": "cloudkms.googleapis.com", "auditLogConfigs": []}
+    configs.append(entry)
+entry.setdefault("auditLogConfigs", []).append({"logType": "DATA_READ"})
+assert json.dumps(policy.get("bindings", []), sort_keys=True) == before
+json.dump(policy, open(dst, "w"))
+PY
+    gc projects set-iam-policy "${PROJECT}" "${POLICY_DIR}/policy.new.json" >/dev/null
+    echo "  Enabled for cloudkms.googleapis.com"
+fi
+
+# 6. GCS bucket
+echo "[6/6] GCS bucket..."
+if gc storage buckets describe "gs://${BUCKET}" --project="${PROJECT}" >/dev/null 2>&1; then
+    echo "  Bucket exists"
+else
+    gc storage buckets create "gs://${BUCKET}" --project="${PROJECT}" --location="${REGION}" \
+        --uniform-bucket-level-access
+fi
+
+# Check the resulting state
+echo ""
+echo "=== Checking the resulting state ==="
+FAILED=0
+ok()   { echo "  OK    $*"; }
+bad()  { echo "  FAIL  $*"; FAILED=1; }
+warn() { echo "  WARN  $*"; }
+
+ACTUAL_CONDITION="$(gc iam workload-identity-pools providers describe "${PROVIDER}" \
+    --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
+    --format='value(attributeCondition)')"
+if [[ "${ACTUAL_CONDITION}" == "${ATTRIBUTE_CONDITION}" ]]; then
+    ok "provider accepts only the production Confidential Space image without debug, in ${PROJECT}"
+else
+    bad "provider condition is '${ACTUAL_CONDITION}', expected '${ATTRIBUTE_CONDITION}'"
+fi
+
+MEMBERS="$(decrypt_members)"
+if [[ -n "${IMAGE_DIGEST}" ]]; then
+    if grep -Fxq "${IMAGE_MEMBER}" <<< "${MEMBERS}"; then
+        ok "decrypt granted to container image ${IMAGE_DIGEST}"
+    else
+        bad "decrypt binding for ${IMAGE_MEMBER} not found"
+    fi
+    if grep -Fxq "${POOL_WIDE_MEMBER}" <<< "${MEMBERS}"; then
+        bad "pool-wide decrypt binding still present: ${POOL_WIDE_MEMBER}"
+    else
+        ok "no pool-wide decrypt binding"
+    fi
+elif grep -Fxq "${POOL_WIDE_MEMBER}" <<< "${MEMBERS}"; then
+    warn "pool-wide decrypt binding present (--allow-broad-binding, development only)"
+else
+    bad "pool-wide decrypt binding not found"
+fi
+while IFS= read -r member; do
+    [[ -z "${member}" || "${member}" == "${POOL_WIDE_MEMBER}" ]] && continue
+    [[ -n "${IMAGE_DIGEST}" && "${member}" == "${IMAGE_MEMBER}" ]] && continue
+    if [[ "${member}" == "${POOL_PRINCIPALS}/attribute.image_digest/"* ]]; then
+        warn "decrypt also granted to another container image: ${member#"${POOL_PRINCIPALS}/attribute.image_digest/"}"
+    else
+        warn "decrypt also granted outside the attested pool: ${member}"
+    fi
+done <<< "${MEMBERS}"
+
+if kms_data_read_enabled; then
+    ok "Cloud KMS DATA_READ audit logs enabled on the project"
+elif [[ "${SKIP_AUDIT_LOG_SETUP}" == "true" ]]; then
+    warn "Cloud KMS DATA_READ audit logs not enabled on the project (setup skipped; check organization-level settings)"
+else
+    bad "Cloud KMS DATA_READ audit logs not enabled on the project"
+fi
+
+if [[ "${FAILED}" -ne 0 ]]; then
+    echo ""
+    echo "ERROR: the resulting state does not match the expected setup (see FAIL lines above)." >&2
+    exit 1
+fi
 
 echo ""
 echo "=== Setup Complete ==="
@@ -173,6 +320,3 @@ echo "Export these for server invocation:"
 echo "  export GCP_KMS_KEY=${KMS_KEY_RESOURCE}"
 echo "  export GCP_WIP_AUDIENCE=${WIP_AUDIENCE}"
 echo "  export GCP_BUCKET=${BUCKET}"
-echo ""
-echo "Next: encrypt and upload a model with:"
-echo "  bash scripts/gcp/encrypt_model.sh <model_dir> <gcs_prefix>"
