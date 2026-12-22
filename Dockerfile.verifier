@@ -24,7 +24,7 @@ COPY ephemeralml-smoke-test/ ephemeralml-smoke-test/
 
 RUN cargo build --release --locked -p ephemeralml-verifier-api
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG CYNTRISEC_BUILD_SHA=unknown
 LABEL org.opencontainers.image.title="Cyntrisec Verification Center" \
       org.opencontainers.image.source="https://github.com/cyntrisec/EphemeralML" \
