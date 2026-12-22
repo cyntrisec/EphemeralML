@@ -1,0 +1,7 @@
+# Findings accepted in the scan of the verifier image (cloudbuild-verifier.yaml).
+# Every entry needs a reason and an end date.
+
+# glibc: buffer overflow in wcrtomb and wcsrtombs when the locale uses the CP1255 character set.
+# The verifier is a Rust program that never sets a locale and does not call these functions.
+# Debian rates the issue as minor and has no fixed package for Debian 13 yet.
+CVE-2026-146838 exp:2027-03-31
