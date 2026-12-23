@@ -307,6 +307,33 @@ pub struct SecureChannelTransport {
     request_timeout: Duration,
 }
 
+/// One request-and-answer exchange on the worker connection.
+///
+/// The worker's answers carry no request number: the answer to a request is
+/// the next message on the connection. That pairing holds only while every
+/// request that was sent is also answered and the answer read. So unless
+/// `answered` is set, dropping this guard closes the connection and the next
+/// request opens a new one.
+///
+/// It covers errors and timeouts, and also the future that drives the
+/// exchange being dropped part-way. That is what happens when the HTTP caller
+/// disconnects while the worker is still computing: without this, the answer
+/// to the abandoned request would be read as the answer to the next caller.
+struct WorkerExchange<'a> {
+    transport: &'a SecureChannelTransport,
+    channel: tokio::sync::MutexGuard<'a, Option<SecureChannel<TcpStream>>>,
+    answered: bool,
+}
+
+impl Drop for WorkerExchange<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            *self.channel = None;
+            self.transport.mark_channel_dead();
+        }
+    }
+}
+
 enum BackendCall {
     Generate {
         text: Zeroizing<String>,
@@ -538,10 +565,29 @@ impl SecureChannelTransport {
                     backend = %self.backend_addr,
                     "secure worker channel failed; reconnecting and retrying request once"
                 );
-                self.clear_attested_state().await;
                 self.send_worker_request_once(req_bytes).await
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Wait for the request's turn on an attested connection.
+    ///
+    /// The request before this one may have closed the connection, because its
+    /// caller left or because it failed. Nothing of this request has been sent
+    /// yet, so that is no failure of this request: it opens a new connection.
+    async fn start_exchange(&self) -> Result<WorkerExchange<'_>, WorkerChannelError> {
+        loop {
+            self.ensure_attested_channel().await?;
+            let channel = self.channel.lock().await;
+            if channel.is_some() {
+                return Ok(WorkerExchange {
+                    transport: self,
+                    channel,
+                    answered: false,
+                });
+            }
+            self.mark_channel_dead();
         }
     }
 
@@ -549,80 +595,44 @@ impl SecureChannelTransport {
         &self,
         req_bytes: Bytes,
     ) -> Result<InferenceHandlerOutput, WorkerChannelError> {
-        self.ensure_attested_channel().await?;
-
-        let mut channel_guard = self.channel.lock().await;
-        let send_result = {
-            let channel = channel_guard.as_mut().ok_or_else(|| {
-                WorkerChannelError::transport_unreachable(
-                    &self.backend_addr,
-                    "channel missing after preflight",
-                )
-            })?;
-            channel.send(req_bytes).await
-        };
-        if let Err(err) = send_result {
-            *channel_guard = None;
-            self.mark_channel_dead();
-            return Err(WorkerChannelError::transport_unreachable(
+        // Until `answered` is set, leaving this function by any route closes
+        // the connection: an error, a timeout, or this future being dropped
+        // because the HTTP caller went away. See `WorkerExchange`.
+        let mut exchange = self.start_exchange().await?;
+        let channel = exchange.channel.as_mut().ok_or_else(|| {
+            WorkerChannelError::transport_unreachable(
                 &self.backend_addr,
-                err,
-            ));
-        }
+                "channel missing after preflight",
+            )
+        })?;
 
-        let response_bytes = {
-            let channel = channel_guard.as_mut().ok_or_else(|| {
-                WorkerChannelError::transport_unreachable(
-                    &self.backend_addr,
-                    "channel missing after send",
-                )
-            })?;
-            loop {
-                let recv = tokio::time::timeout(self.request_timeout, channel.recv()).await;
-                let msg = match recv {
-                    Ok(Ok(msg)) => msg,
-                    Ok(Err(err)) => {
-                        break Err(WorkerChannelError::transport_unreachable(
-                            &self.backend_addr,
-                            err,
-                        ));
-                    }
-                    Err(_) => {
-                        break Err(WorkerChannelError::timeout(
-                            "worker inference timed out".to_string(),
-                        ));
-                    }
-                };
-                match msg {
-                    Message::Heartbeat => continue,
-                    Message::Data(bytes) => break Ok(bytes),
-                    other => {
-                        break Err(WorkerChannelError::protocol(format!(
-                            "unexpected worker message: {other:?}"
-                        )));
-                    }
+        channel
+            .send(req_bytes)
+            .await
+            .map_err(|err| WorkerChannelError::transport_unreachable(&self.backend_addr, err))?;
+
+        let response_bytes = loop {
+            let msg = tokio::time::timeout(self.request_timeout, channel.recv())
+                .await
+                .map_err(|_| WorkerChannelError::timeout("worker inference timed out".to_string()))?
+                .map_err(|err| {
+                    WorkerChannelError::transport_unreachable(&self.backend_addr, err)
+                })?;
+            match msg {
+                Message::Heartbeat => continue,
+                Message::Data(bytes) => break bytes,
+                other => {
+                    return Err(WorkerChannelError::protocol(format!(
+                        "unexpected worker message: {other:?}"
+                    )));
                 }
             }
         };
-        let response_bytes = match response_bytes {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                *channel_guard = None;
-                self.mark_channel_dead();
-                return Err(err);
-            }
-        };
 
-        let response: WorkerResponse = match serde_json::from_slice(&response_bytes) {
-            Ok(response) => response,
-            Err(e) => {
-                *channel_guard = None;
-                self.mark_channel_dead();
-                return Err(WorkerChannelError::protocol(format!(
-                    "decode WorkerResponse: {e}"
-                )));
-            }
-        };
+        let response: WorkerResponse = serde_json::from_slice(&response_bytes)
+            .map_err(|e| WorkerChannelError::protocol(format!("decode WorkerResponse: {e}")))?;
+        exchange.answered = true;
+
         match response {
             WorkerResponse::Ok(output) => Ok(*output),
             WorkerResponse::Err(err) => Err(WorkerChannelError::inference(format!(
