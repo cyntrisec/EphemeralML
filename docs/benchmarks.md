@@ -174,6 +174,15 @@ Measured using Audit message round-trips through the host proxy (with 3 warmup r
 | Baseline SHA-256 | `c4f3b51daa1900db...` |
 | Enclave SHA-256 | `8425c4f36d93057f...` |
 
+> This compares the enclave with the same code on bare metal, not with the
+> original PyTorch model. When these records were made, both sides let the model
+> read the tokenizer's padding (every text is padded to 128 tokens), so the
+> recorded vectors differ from the original model's: cosine 0.56 to 0.74 on
+> short texts. That has been fixed (see the changelog), and
+> `enclave/tests/candle_inference_test.rs` now checks the vectors against
+> references computed by PyTorch from the original weights. Latency is not
+> affected: the model still processes 128 tokens.
+
 Enclave produces **near-identical** embeddings to bare metal. The tiny FP-level differences (5.8e-7) are within f32 precision and do not affect downstream quality.
 
 ### 6. Security Primitives (Tier 4)

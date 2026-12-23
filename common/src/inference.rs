@@ -111,8 +111,15 @@ pub fn run_single_inference(
         .unsqueeze(0)
         .unwrap();
 
+    // Tell the model which tokens are real: the tokenizer may pad to a fixed
+    // length, and without the mask the model reads the padding as text.
+    let attention_mask_t = Tensor::new(&attention_mask[..], device)
+        .unwrap()
+        .unsqueeze(0)
+        .unwrap();
+
     let output = model
-        .forward(&input_ids_t, &token_type_ids_t, None)
+        .forward(&input_ids_t, &token_type_ids_t, Some(&attention_mask_t))
         .expect("inference failed");
 
     // Mean pooling over sequence dimension

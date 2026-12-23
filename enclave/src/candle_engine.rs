@@ -242,16 +242,25 @@ impl CandleInferenceEngine {
             .unsqueeze(0)
             .map_err(|e| EnclaveError::CandleError(e.to_string()))?;
 
+        // The tokenizer may pad the text to a fixed length (the MiniLM tokenizer
+        // pads to 128 tokens). The model must be told which tokens are real:
+        // without the mask it reads the padding as part of the text and every
+        // token's output changes.
+        let mask = Tensor::new(attention_mask, &loaded.device)
+            .map_err(|e| EnclaveError::CandleError(e.to_string()))?;
+        let model_mask = mask
+            .unsqueeze(0)
+            .map_err(|e| EnclaveError::CandleError(e.to_string()))?;
+
         let embeddings = loaded
             .model
-            .forward(&input_ids, &token_type_ids, None)
+            .forward(&input_ids, &token_type_ids, Some(&model_mask))
             .map_err(|e| EnclaveError::CandleError(e.to_string()))?
             .squeeze(0)
             .map_err(|e| EnclaveError::CandleError(e.to_string()))?;
 
         // Mask-aware mean pooling
-        let mask = Tensor::new(attention_mask, &loaded.device)
-            .map_err(|e| EnclaveError::CandleError(e.to_string()))?
+        let mask = mask
             .to_dtype(embeddings.dtype())
             .map_err(|e| EnclaveError::CandleError(e.to_string()))?;
 

@@ -48,3 +48,100 @@ fn test_candle_inference_minilm() {
     assert!(sum > 0.0);
     println!("Embedding sum of absolute values: {}", sum);
 }
+
+#[derive(serde::Deserialize)]
+struct ReferenceVectors {
+    weights_sha256: String,
+    cases: Vec<ReferenceCase>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReferenceCase {
+    text: String,
+    real_tokens: usize,
+    vector: Vec<f32>,
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    dot / (norm(a) * norm(b))
+}
+
+/// The vectors must be the original model's vectors, not merely vectors.
+///
+/// `fixtures/minilm_reference_vectors.json` holds vectors computed by PyTorch
+/// from the original all-MiniLM-L6-v2 weights with the model card's recipe:
+/// the attention mask is given to the model, then mean pooling over the real
+/// tokens. The shipped tokenizer pads every text to 128 tokens; an engine that
+/// lets the model read that padding returns vectors with a cosine of 0.56 to
+/// 0.74 to these references on the short texts below.
+#[test]
+fn minilm_vectors_match_the_original_model() {
+    use sha2::{Digest, Sha256};
+
+    let config_path = "../test_assets/minilm/config.json";
+    let weights_path = "../test_assets/minilm/model.safetensors";
+    let tokenizer_path = "../test_assets/minilm/tokenizer.json";
+
+    if !Path::new(weights_path).exists() {
+        println!("Skipping test: model weights not found (run scripts/download_model.sh)");
+        return;
+    }
+
+    let reference: ReferenceVectors =
+        serde_json::from_str(include_str!("fixtures/minilm_reference_vectors.json"))
+            .expect("reference vectors should parse");
+
+    let weights = fs::read(weights_path).expect("Failed to read weights");
+    assert_eq!(
+        hex::encode(Sha256::digest(&weights)),
+        reference.weights_sha256,
+        "the reference vectors were computed from the original all-MiniLM-L6-v2 weights; \
+         {weights_path} is a different file"
+    );
+
+    let engine = CandleInferenceEngine::new().expect("Failed to create engine");
+    engine
+        .register_model(
+            "minilm-l6-v2",
+            &fs::read(config_path).expect("Failed to read config"),
+            &weights,
+            &fs::read(tokenizer_path).expect("Failed to read tokenizer"),
+        )
+        .expect("Failed to register model");
+
+    assert!(
+        reference.cases.iter().any(|case| case.real_tokens < 16)
+            && reference.cases.iter().any(|case| case.real_tokens == 128),
+        "the cases should cover a short text and one that fills the token limit"
+    );
+
+    for case in &reference.cases {
+        let output = engine
+            .execute_by_id("minilm-l6-v2", case.text.as_bytes())
+            .expect("Inference failed");
+        assert_eq!(output.len(), case.vector.len());
+
+        let largest_difference = output
+            .iter()
+            .zip(&case.vector)
+            .map(|(ours, original)| (ours - original).abs())
+            .fold(0.0f32, f32::max);
+        let cosine = cosine(&output, &case.vector);
+        println!(
+            "{:>3} tokens: cosine {:.7}, largest difference {:.1e}: {:?}",
+            case.real_tokens,
+            cosine,
+            largest_difference,
+            case.text.chars().take(40).collect::<String>()
+        );
+
+        assert!(
+            cosine > 0.99999 && largest_difference < 1e-4,
+            "vector differs from the original model's for {:?}: cosine {cosine:.6}, \
+             largest difference {largest_difference:.2e}",
+            case.text
+        );
+    }
+}
