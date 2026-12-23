@@ -302,7 +302,14 @@ See [`docs/DEPLOY.md`](docs/DEPLOY.md) for a production deployment guide
 - **Single backend connection** — the gateway maintains one `SecureChannel` to the backend
   (plus optionally one to a dedicated embedding backend).
   Concurrent requests are serialized through a mutex. For production throughput,
-  run multiple gateway instances behind a load balancer.
+  run multiple gateway instances behind a load balancer, each with a backend of its
+  own: a backend in direct mode serves one gateway at a time, and the next one waits
+  until the first has disconnected.
+- **Requests cannot be cancelled in the backend** — a backend in direct mode finishes
+  what it has started. When a caller disconnects, the next caller's turn comes after
+  that. When a request takes longer than `EPHEMERALML_REQUEST_TIMEOUT_SECS`, the
+  gateway opens a new connection, and the backend answers it once it is done with the
+  old request.
 - **Token counts are approximate** (`chars/4` heuristic, not a real tokenizer).
 - **No model routing** — all requests go to the configured `EPHEMERALML_DEFAULT_MODEL`
   (embeddings go to `EPHEMERALML_EMBEDDING_BACKEND_ADDR` when set).

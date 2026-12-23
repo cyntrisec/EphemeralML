@@ -20,8 +20,8 @@ use tokio::sync::{Mutex, Notify};
 use ephemeral_ml_client::{SecureClient, SecureEnclaveClient};
 
 /// Default timeout for TCP liveness probes and connect attempts.
-/// Used by both the background reconnect loop and request-path
-/// `ensure_connected()` to bound how long the client mutex is held.
+/// Used by both the background reconnect loop and the request path to bound
+/// how long the client mutex is held for connecting.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for a single reconnect loop.
@@ -103,21 +103,29 @@ pub fn spawn_reconnect_loop(
                     }
                 };
 
-                // Double-check: another task (e.g. ensure_connected) may have
-                // reconnected while we waited for the lock.
+                // Double-check: a request may have reconnected while we waited
+                // for the lock.
                 if connected.load(Ordering::Acquire) {
                     continue;
                 }
 
                 // Bound the establish_channel call so a hanging TCP connect
                 // doesn't hold the mutex indefinitely.
-                tokio::time::timeout(CONNECT_TIMEOUT, c.establish_channel(&handle.backend_addr))
-                    .await
+                let reconnected = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    c.establish_channel(&handle.backend_addr),
+                )
+                .await;
+                if matches!(reconnected, Ok(Ok(()))) {
+                    // While the lock is still held: a request that comes next
+                    // and loses the connection again must have the last word.
+                    connected.store(true, Ordering::Release);
+                }
+                reconnected
             };
 
             match reconnected {
                 Ok(Ok(())) => {
-                    connected.store(true, Ordering::Release);
                     tracing::info!(
                         backend = %handle.backend_name,
                         attempt,
