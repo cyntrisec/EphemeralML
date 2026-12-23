@@ -555,7 +555,7 @@ impl SecureClient for SecureEnclaveClient {
         // time does not answer the new connection while the old one is open.
         self.end_session();
 
-        let stream = TcpStream::connect(addr)
+        let stream = crate::connection::connect(addr)
             .await
             .map_err(|e| ClientError::Client(EphemeralError::NetworkError(e.to_string())))?;
 

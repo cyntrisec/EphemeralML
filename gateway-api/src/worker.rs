@@ -21,6 +21,7 @@ use confidential_ml_transport::{
     AttestationVerifier as TransportAttestationVerifier, Error as TransportError,
     ExpectedMeasurements, Message, MockProvider, SecureChannel, SessionConfig,
 };
+use ephemeral_ml_client::connection::connect;
 use ephemeral_ml_client::secure_client::{InferenceHandlerInput, InferenceHandlerOutput};
 use ephemeral_ml_client::{
     InferenceResult, ModelIdentity, ModelManifest, SecureClient, SecureEnclaveClient,
@@ -443,7 +444,7 @@ impl SecureChannelTransport {
 
         self.clear_attested_state().await;
 
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.backend_addr))
+        let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.backend_addr))
             .await
             .map_err(|_| {
                 WorkerChannelError::transport_unreachable(
