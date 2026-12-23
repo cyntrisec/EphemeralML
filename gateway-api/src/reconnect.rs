@@ -7,6 +7,9 @@
 //! While connected, the loop performs a TCP liveness probe every
 //! `health_interval`. If the probe fails, it marks the backend disconnected
 //! and begins reconnect attempts immediately.
+//!
+//! The secure worker channel has a loop of its own, without the probe: see
+//! [`spawn_worker_reconnect_loop`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +21,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 
 use ephemeral_ml_client::{SecureClient, SecureEnclaveClient};
+
+use crate::worker::WorkerChannel;
 
 /// Default timeout for TCP liveness probes and connect attempts.
 /// Used by both the background reconnect loop and the request path to bound
@@ -161,6 +166,72 @@ pub fn spawn_reconnect_loop(
                         attempt,
                         delay_ms = delay.as_millis() as u64,
                         "Background reconnect timed out, backing off"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    })
+}
+
+/// Spawn a background reconnect loop for one secure worker channel.
+///
+/// The secure worker channel opens its connection when a request needs one.
+/// That alone does not bring a gateway back: `/readyz` answers 503 while there
+/// is no connection, and whoever follows `/readyz` sends no request to a
+/// gateway that is not ready. So this loop opens the connection as soon as it
+/// is known to be gone, whether the worker restarted, a request failed or a
+/// caller left before its answer, and also when the gateway starts.
+///
+/// There is no liveness probe here: each one would be a further connection to
+/// the enclave. A connection that was lost in silence is noticed by the next
+/// request, which is then sent again on a new one.
+///
+/// The channel bounds the connect and the handshake itself, and lets only one
+/// caller open a connection at a time, so the loop and the requests that come
+/// meanwhile share one attempt.
+pub fn spawn_worker_reconnect_loop(
+    handle: ReconnectHandle,
+    worker_channel: Arc<dyn WorkerChannel>,
+    connected: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rng = StdRng::from_entropy();
+        let mut attempt: u32 = 0;
+
+        loop {
+            if connected.load(Ordering::Acquire) {
+                attempt = 0;
+                tokio::select! {
+                    _ = tokio::time::sleep(handle.health_interval) => {}
+                    _ = notify.notified() => {}
+                }
+                continue;
+            }
+
+            attempt = attempt.saturating_add(1);
+            match worker_channel.establish().await {
+                Ok(()) => {
+                    tracing::info!(
+                        backend = %handle.backend_name,
+                        attempt,
+                        "Background reconnect succeeded"
+                    );
+                }
+                Err(e) => {
+                    let delay = compute_backoff(
+                        attempt,
+                        handle.backoff_base_ms,
+                        handle.backoff_cap_ms,
+                        &mut rng,
+                    );
+                    tracing::warn!(
+                        backend = %handle.backend_name,
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %e,
+                        "Background reconnect failed, backing off"
                     );
                     tokio::time::sleep(delay).await;
                 }

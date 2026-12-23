@@ -5,8 +5,10 @@ use clap::Parser;
 use ephemeral_ml_client::SecureEnclaveClient;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{install_env_aliases, install_local_proxy_defaults, GatewayConfig};
-use crate::reconnect::{spawn_reconnect_loop, ReconnectHandle};
+use crate::config::{
+    install_env_aliases, install_local_proxy_defaults, GatewayConfig, WorkerChannelKind,
+};
+use crate::reconnect::{spawn_reconnect_loop, spawn_worker_reconnect_loop, ReconnectHandle};
 use crate::state::AppState;
 use crate::worker::PreflightReport;
 
@@ -160,51 +162,65 @@ fn log_active_endpoints(config: &GatewayConfig) {
     );
 }
 
-fn spawn_reconnect_tasks(config: &GatewayConfig, state: &AppState) {
+/// Start the background reconnect loop of each configured backend, unless
+/// `reconnect_enabled` is off.
+pub fn spawn_reconnect_tasks(config: &GatewayConfig, state: &AppState) {
     if !config.reconnect_enabled {
         return;
     }
-    if config.worker_channel_kind == crate::config::WorkerChannelKind::Secure {
-        tracing::info!(
-            worker_channel = ?config.worker_channel_kind,
-            "Background reconnect is owned by the secure worker transport"
-        );
-        return;
-    }
 
-    let health_interval = Duration::from_secs(config.reconnect_health_interval_secs);
+    let handle = |backend_name: &str, backend_addr: &str| ReconnectHandle {
+        backend_name: backend_name.to_string(),
+        backend_addr: backend_addr.to_string(),
+        backoff_base_ms: config.reconnect_backoff_base_ms,
+        backoff_cap_ms: config.reconnect_backoff_cap_ms,
+        health_interval: Duration::from_secs(config.reconnect_health_interval_secs),
+    };
 
-    let _main_reconnect = spawn_reconnect_loop(
-        ReconnectHandle {
-            backend_name: "main".to_string(),
-            backend_addr: config.backend_addr.clone(),
-            backoff_base_ms: config.reconnect_backoff_base_ms,
-            backoff_cap_ms: config.reconnect_backoff_cap_ms,
-            health_interval,
-        },
-        state.client.clone(),
-        state.connected.clone(),
-        state.reconnect_notify.clone(),
-    );
+    match config.worker_channel_kind {
+        WorkerChannelKind::Http => {
+            let _main_reconnect = spawn_reconnect_loop(
+                handle("main", &config.backend_addr),
+                state.client.clone(),
+                state.connected.clone(),
+                state.reconnect_notify.clone(),
+            );
 
-    if let (Some(ref emb_addr), Some(ref emb_client)) =
-        (&config.embedding_backend_addr, &state.embedding_client)
-    {
-        let _emb_reconnect = spawn_reconnect_loop(
-            ReconnectHandle {
-                backend_name: "embedding".to_string(),
-                backend_addr: emb_addr.clone(),
-                backoff_base_ms: config.reconnect_backoff_base_ms,
-                backoff_cap_ms: config.reconnect_backoff_cap_ms,
-                health_interval,
-            },
-            emb_client.clone(),
-            state.embedding_connected.clone(),
-            state.embedding_reconnect_notify.clone(),
-        );
+            if let (Some(emb_addr), Some(emb_client)) =
+                (&config.embedding_backend_addr, &state.embedding_client)
+            {
+                let _emb_reconnect = spawn_reconnect_loop(
+                    handle("embedding", emb_addr),
+                    emb_client.clone(),
+                    state.embedding_connected.clone(),
+                    state.embedding_reconnect_notify.clone(),
+                );
+            }
+        }
+        WorkerChannelKind::Secure => {
+            let _main_reconnect = spawn_worker_reconnect_loop(
+                handle("main", &config.backend_addr),
+                state.worker_channel.clone(),
+                state.connected.clone(),
+                state.reconnect_notify.clone(),
+            );
+
+            if let (Some(emb_addr), Some(emb_worker_channel)) = (
+                &config.embedding_backend_addr,
+                &state.embedding_worker_channel,
+            ) {
+                let _emb_reconnect = spawn_worker_reconnect_loop(
+                    handle("embedding", emb_addr),
+                    emb_worker_channel.clone(),
+                    state.embedding_connected.clone(),
+                    state.embedding_reconnect_notify.clone(),
+                );
+            }
+        }
     }
 
     tracing::info!(
+        worker_channel = ?config.worker_channel_kind,
         backoff_base_ms = config.reconnect_backoff_base_ms,
         backoff_cap_ms = config.reconnect_backoff_cap_ms,
         health_interval_secs = config.reconnect_health_interval_secs,

@@ -491,12 +491,17 @@ impl SecureChannelTransport {
             ))
         })?;
 
+        // All of it under the channel lock. A request that finds the old
+        // connection gone marks it dead under the same lock, and must not take
+        // away the receipt key of the connection that is just being set up.
+        let mut current = self.channel.lock().await;
         if let Ok(mut guard) = self.receipt_signing_pubkey.write() {
             *guard = Some(hex::encode(worker_user_data.receipt_signing_pubkey));
         }
-        *self.channel.lock().await = Some(channel);
+        *current = Some(channel);
         self.connected.store(true, Ordering::Release);
         self.attestation_verified.store(true, Ordering::Release);
+        drop(current);
         tracing::info!(
             backend = %self.backend_addr,
             model_id = %worker_user_data.model_id,

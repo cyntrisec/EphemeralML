@@ -325,6 +325,9 @@ See [`docs/DEPLOY.md`](docs/DEPLOY.md) for a production deployment guide
   Request handlers also trigger instant reconnect via `Notify`. All reconnect
   attempts are bounded by a 5 s connect timeout to avoid blocking request
   handlers. Disable with `EPHEMERALML_RECONNECT_ENABLED=false`.
+  With `CYNTRISEC_WORKER_CHANNEL=secure` there are no liveness probes: a worker
+  that went away in silence is noticed by the next request, and the background
+  task then reconnects in the same way.
 - **PHI-safe logging** — prompts/outputs never logged; only request IDs, model, latency, receipt presence.
 
 ## Architecture
