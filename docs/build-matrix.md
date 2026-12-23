@@ -39,7 +39,7 @@
 | `ephemeralml-verify` | Receipt verifier | `--features mock` | `--features production` | `--features gcp` |
 | `ephemeralml-report` | Execution report generator | `--features mock` | `--features production` | `--features gcp` |
 | `ephemeralml-runtime-passport` | Runtime passport generator | `--features mock` | `--features production` | `--features gcp` |
-| `verify_receipt`, `benchmark_cose`, `generate_compliance_report` | Legacy/support utilities | `--features mock` | `--features production` where applicable | N/A / as applicable |
+| `benchmark_cose`, `generate_compliance_report` | Legacy/support utilities | `--features mock` | `--features production` where applicable | N/A / as applicable |
 
 ## Build Commands
 

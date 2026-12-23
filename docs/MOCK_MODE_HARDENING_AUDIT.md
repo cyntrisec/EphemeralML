@@ -2,6 +2,9 @@
 
 **Date:** 2026-02-19
 **Status note:** Updated 2026-05-03 for the later enclave one-way-host-verifier cleanup.
+**Status note:** The `verify_receipt` program this record refers to (findings E-4, D.15–D.17
+and "Issue 1") was later removed. Its commands below no longer run; `ephemeralml-verify` is the
+supported receipt verifier.
 **Scope:** 3 repos — EphemeralML-cyntrisec, confidential-ml-transport, confidential-ml-pipeline
 **Build target:** `CARGO_TARGET_DIR=/tmp/eml-target`
 
