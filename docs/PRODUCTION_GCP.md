@@ -133,9 +133,10 @@ the IAM condition `attribute.image_digest == '<digest>'`; Cloud IAM rejects that
 expression and the error was suppressed, so those setups have no image pin and grant
 decrypt to the whole pool. Re-run with `--image-digest` to fix them.
 
-**Known limit.** The `STABLE` support attribute has been checked on the CPU
-production image only. Confirm that the Confidential Space image used for GPU
-workloads carries it before running GPU deployments against this provider.
+**GPU workloads.** The production Confidential Space image on a GPU machine
+(`confidential-space` on `a3-highgpu-1g`) meets the condition: on 2026-12-23 its token
+carried `STABLE` and `dbgstat` `disabled-since-boot`. Releasing the model key to a GPU
+machine under this condition has not been tried yet.
 
 **Auto-chain**: After successful setup, the CLI automatically persists KMS outputs to
 `.env.gcp` so downstream commands (`package-model`, `deploy`, `verify`) pick them up
