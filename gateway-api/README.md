@@ -79,6 +79,7 @@ values, state transitions, K8s/ECS probe mapping, and operator actions.
 | `x-ephemeralml-receipt-present` | `true` or `false` — whether an AIR v1 receipt was produced |
 | `x-ephemeralml-receipt-sha256` | SHA-256 of the receipt, when present |
 | `x-ephemeralml-model-manifest-sha256` | SHA-256 of the model manifest, when available |
+| `x-ephemeralml-receipt-count` | Number of receipts behind this response. Sent only when the request carried several inputs (see [Several inputs in one embeddings request](#several-inputs-in-one-embeddings-request)) |
 
 The full receipt is **not** sent in headers by default (proxy/LB header-size
 limits are typically 4-8 KB, and receipts can exceed this). To opt in:
@@ -107,6 +108,24 @@ Set `EPHEMERALML_INCLUDE_METADATA_JSON=true` to add `_ephemeralml` to response b
   }
 }
 ```
+
+### Several inputs in one embeddings request
+
+Each input of a `/v1/embeddings` request is a separate inference with its own
+receipt (and its own stored bundle, where bundles are emitted). The receipt
+headers and the response-level `_ephemeralml` object describe one receipt: that
+of the **last** input. When a request carries more than one input:
+
+- `x-ephemeralml-receipt-count` (also `x-cyntrisec-receipt-count`) gives the
+  number of receipts, so a caller that reads only headers knows they describe
+  the last of several;
+- with JSON metadata enabled, every item of `data` carries its own
+  `_ephemeralml` object with the same fields as above, which ties each vector
+  to its receipt.
+
+A response to a single input is unchanged. To get every receipt from headers
+alone, send one input per request. An empty string as input is refused with
+`400`.
 
 ### Model Semantics
 

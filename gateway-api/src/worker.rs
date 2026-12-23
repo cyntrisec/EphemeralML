@@ -743,6 +743,7 @@ impl WorkerChannel for HttpBackendChannel {
                 object: "embedding",
                 embedding: output.output_tensor,
                 index,
+                metadata: None,
             });
         }
 
@@ -839,6 +840,7 @@ impl WorkerChannel for SecureChannelTransport {
                 object: "embedding",
                 embedding: output.output_tensor,
                 index: data.len(),
+                metadata: None,
             });
         }
         Ok(EmbeddingResponse {
@@ -1090,6 +1092,7 @@ mod tests {
                     object: "embedding",
                     embedding: vec![1.0, 2.0],
                     index: 0,
+                    metadata: None,
                 }],
                 model: req.model.clone(),
                 usage: Usage {

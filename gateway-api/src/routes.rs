@@ -711,6 +711,17 @@ pub async fn embeddings(
         );
     }
 
+    // The worker refuses an empty payload. Answer for it here, as the caller's
+    // mistake it is, before any text of the request is sent for inference.
+    if texts.iter().any(|text| text.is_empty()) {
+        return error_response_with_id(
+            StatusCode::BAD_REQUEST,
+            ErrorResponse::invalid_request("input must not contain an empty string.")
+                .with_param("input"),
+            &request_id,
+        );
+    }
+
     // Reject encoding_format="base64" — only "float" is supported.
     if let Some(ref fmt) = req.encoding_format {
         if fmt != "float" {
@@ -752,7 +763,14 @@ pub async fn embeddings(
 
     let mut data = Vec::with_capacity(texts.len());
     let mut total_tokens: u32 = 0;
-    let mut last_result: Option<InferenceResult> = None;
+    // Every input is a separate inference with its own receipt. The
+    // response-level metadata and the receipt headers hold one receipt: that
+    // of the last input, as before. With several inputs each item also names
+    // its own (when metadata JSON is enabled), and a header gives their number.
+    let several_inputs = texts.len() > 1;
+    let name_each = several_inputs && state.config.include_metadata_json;
+    let mut receipt_count: u64 = 0;
+    let mut metadata: Option<EphemeralMetadata> = None;
 
     for (i, text) in texts.iter().enumerate() {
         let result = worker
@@ -788,22 +806,26 @@ pub async fn embeddings(
         let tokens = estimate_tokens(text.as_str());
         total_tokens += tokens;
 
+        let item_metadata = build_metadata(&state, &inference_result, &req.model, model_id);
         data.push(EmbeddingData {
             object: "embedding",
             embedding: inference_result.output_tensor.clone(),
             index: i,
+            metadata: if name_each {
+                item_metadata.clone()
+            } else {
+                None
+            },
         });
+        if inference_result.air_v1_receipt_b64.is_some() {
+            receipt_count += 1;
+        }
+        metadata = item_metadata;
 
         zeroize_inference_output(&mut inference_result);
-        last_result = Some(inference_result);
     }
 
     let elapsed_ms = start.elapsed().as_millis();
-
-    let metadata = last_result
-        .as_ref()
-        .map(|r| build_metadata(&state, r, &req.model, model_id))
-        .unwrap_or(None);
 
     let response_model = if use_separate {
         state
@@ -845,6 +867,16 @@ pub async fn embeddings(
         headers.insert("x-request-id", v);
     }
     attach_metadata_headers(&mut headers, &metadata, &state);
+    if several_inputs {
+        // Tells a caller who reads only the headers that they describe the
+        // last of several receipts.
+        insert_dual_header(
+            &mut headers,
+            "x-ephemeralml-receipt-count",
+            "x-cyntrisec-receipt-count",
+            HeaderValue::from(receipt_count),
+        );
+    }
 
     (StatusCode::OK, headers, Json(body)).into_response()
 }

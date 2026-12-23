@@ -639,6 +639,25 @@ async fn embeddings_rejects_empty_input() {
     assert_eq!(json["error"]["param"], "input");
 }
 
+/// An empty text is the caller's mistake. The backend of this router is
+/// unavailable, so a 400 also shows the request was refused before it was
+/// sent anywhere (it used to come back as 502).
+#[tokio::test]
+async fn embeddings_rejects_empty_string_input() {
+    for input in [serde_json::json!(""), serde_json::json!(["hello", ""])] {
+        let app = test_router_with_capabilities(None, false, false, "chat,embeddings");
+        let body = serde_json::json!({
+            "model": "text-embedding-3-small",
+            "input": input
+        });
+        let req = json_request("POST", "/v1/embeddings", body, None);
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = body_json(resp).await;
+        assert_eq!(json["error"]["param"], "input");
+    }
+}
+
 #[tokio::test]
 async fn embeddings_rejects_base64_encoding_format() {
     let app = test_router_with_capabilities(None, false, false, "chat,embeddings");
