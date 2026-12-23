@@ -21,6 +21,7 @@ pub mod attestation_bridge;
 pub mod audit;
 pub mod bundle_emit;
 pub mod candle_engine;
+pub mod client_queue;
 pub mod crypto_util;
 pub mod egress_vsock_client;
 pub mod error;
