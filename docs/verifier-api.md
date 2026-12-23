@@ -44,7 +44,7 @@ The health response identifies the exact deployed source and runtime revision:
 {
   "status": "ok",
   "service": "ephemeralml-verifier",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "build_sha": "<40-character-git-sha>",
   "cloud_revision": "trust-center-git-<short-sha>"
 }
