@@ -414,6 +414,8 @@ fn verify_receipt_binding(
 
 ## Freshness and Replay Protection
 
+> **What is implemented:** the attested handshake of `confidential-ml-transport`. The client sends a random nonce, the enclave's evidence has to carry it, and the client compares the two (handshake protocol version 5). A nonce is good for one handshake only, so the client keeps no history of them. The tracker described below is a helper type of the client library that the handshake does not use. What this protects against, and what not, is in [`THREAT-MODEL-STRIDE.md`](THREAT-MODEL-STRIDE.md), §7.
+
 ### Client-Side Freshness Tracking
 
 **Nonce Management**:
