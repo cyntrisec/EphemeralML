@@ -53,7 +53,12 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+      # The MiniLM vector test needs the weights; without them it would skip.
+      - name: Prepare model
+        run: bash scripts/download_model.sh
       - run: cargo test --workspace --features mock
+        env:
+          EPHEMERALML_REQUIRE_MODEL_ASSETS: '1'
       - run: cargo test --no-default-features --features gcp -p ephemeral-ml-enclave
 
   mock-gate:

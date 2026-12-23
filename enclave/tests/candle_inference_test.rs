@@ -85,6 +85,13 @@ fn minilm_vectors_match_the_original_model() {
     let tokenizer_path = "../test_assets/minilm/tokenizer.json";
 
     if !Path::new(weights_path).exists() {
+        // CI sets this so that a missing download cannot turn the check into
+        // a silent pass.
+        assert!(
+            std::env::var_os("EPHEMERALML_REQUIRE_MODEL_ASSETS").is_none(),
+            "EPHEMERALML_REQUIRE_MODEL_ASSETS is set, but {weights_path} is missing \
+             (run scripts/download_model.sh)"
+        );
         println!("Skipping test: model weights not found (run scripts/download_model.sh)");
         return;
     }
