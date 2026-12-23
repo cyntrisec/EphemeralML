@@ -360,5 +360,6 @@ Cleanup reminder:
   aws cloudformation delete-stack --region '${AWS_REGION_NAME}' --stack-name '${STACK_NAME}'
   aws cloudformation wait stack-delete-complete --region '${AWS_REGION_NAME}' --stack-name '${STACK_NAME}'
 
-Then delete retained bucket/log groups/KMS keys exactly as documented in docs/pilot-deployment-runbook.md.
+The evidence bucket and the KMS keys are kept on purpose. To keep or remove them, follow
+"Clean Up" in docs/pilot-deployment-runbook.md.
 EOF

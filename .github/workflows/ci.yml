@@ -233,6 +233,10 @@ jobs:
           shellcheck scripts/trust-center-drift-check.sh
       - name: Deploy metadata regression test
         run: bash scripts/test_deploy_metadata.sh
+      - name: Worker template regression test
+        run: |
+          shellcheck scripts/aws/test_worker_template.sh
+          bash scripts/aws/test_worker_template.sh
 
   release-gate:
     name: Release Gate (GCP)

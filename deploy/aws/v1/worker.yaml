@@ -225,8 +225,14 @@ Resources:
               Condition:
                 StringEquals:
                   kms:ViaService: !Sub s3.${AWS::Region}.amazonaws.com
+                # The evidence bucket has S3 Bucket Keys enabled, and S3 then
+                # presents the bucket ARN as the encryption context, not the
+                # object ARN. Matching only "<bucket>/*" refuses every read.
+                # Both forms are accepted, for this bucket only.
                 StringLike:
-                  kms:EncryptionContext:aws:s3:arn: !Sub arn:${AWS::Partition}:s3:::${EvidenceBucketName}/*
+                  kms:EncryptionContext:aws:s3:arn:
+                    - !Sub arn:${AWS::Partition}:s3:::${EvidenceBucketName}
+                    - !Sub arn:${AWS::Partition}:s3:::${EvidenceBucketName}/*
             - !Ref AWS::NoValue
 
   EvidenceKeyAlias:
