@@ -194,12 +194,11 @@ jobs:
           printf 'ECR Public aliases: %s\n' "$aliases"
           printf '%s\n' "$aliases" | tr '\t' '\n' | grep -Fx "$ECR_PUBLIC_NAMESPACE" >/dev/null
 
+      # Installed in a dry run too, so that it shows whether the two tools can still be had.
       - name: Install ORAS
-        if: needs.release-tag.outputs.push == 'true'
         uses: oras-project/setup-oras@v1
 
       - name: Install cosign
-        if: needs.release-tag.outputs.push == 'true'
         uses: sigstore/cosign-installer@v3
         with:
           cosign-release: 'v2.4.1'
