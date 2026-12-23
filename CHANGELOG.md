@@ -28,6 +28,9 @@
 - **AIR v1 audit fixes**: Pipeline chaining now excludes AIR v1 sidecar tensors from legacy `previous_receipt_hash`, `ephemeralml-verify` rejects legacy-only flags in AIR mode instead of silently ignoring them, and GCP `verify.sh`/`mvp_gpu_e2e.sh` support strict AIR v1 verification enforcement (enabled by default in MVP E2E via `EPHEMERALML_REQUIRE_AIR_V1_VERIFY=true`).
 - **Nitro AIR/trust-center evidence path**: The Nitro pipeline now emits a boot attestation sidecar (`__attestation__`), `ephemeralml-verify` can verify both legacy and AIR v1 receipts from that attestation, and the verifier API upload flow accepts `attestation_file` as an alternative to raw public-key input.
 
+### Fixed
+- **Receipt bundle address no longer lost on Nitro**: after the parent's egress helper answers and closes, the enclave kernel (4.14) sometimes reports the close as `ENOTCONN` instead of end of stream. `enclave/src/egress_vsock_client.rs` took that for a failed upload although the answer had arrived in full, and the inference response was returned without `x-cyntrisec-bundle-url` / `x-cyntrisec-bundle-sha256`. `ENOTCONN` after received data now ends the read; the CBOR decoder still rejects an incomplete answer, and `ENOTCONN` before any data stays an error.
+
 ### Changed
 - **Verification page model version**: the result panel no longer shows a doubled "v" ("vv1.0") when the receipt's model version already starts with one, as the legacy sample's does.
 - **`ephemeralml-report` exit status**: the program exits 3 when the report it wrote does not pass. It used to exit 0 whenever a report was written, whatever the report said, so a caller that read only the exit status took a rejected receipt for an accepted one. The other statuses keep their meaning: 1, no report was written (unreadable input, values that do not parse); 2, the command line was not understood. `--help` lists them.

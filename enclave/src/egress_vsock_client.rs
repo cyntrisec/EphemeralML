@@ -78,12 +78,21 @@ where
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = stream.read(&mut buf).await.map_err(|err| {
-            EgressError::new(
-                "egress.transport_unreachable",
-                format!("failed to read egress response: {err}"),
-            )
-        })?;
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            // The parent answers and closes at once. If its close is processed
+            // before this read, the enclave kernel (4.14) reports ENOTCONN here
+            // instead of end of stream, although the answer has been received
+            // in full. Take that as the end; whether the answer is complete is
+            // decided by the CBOR decoder, which rejects a truncated one.
+            Err(err) if err.kind() == std::io::ErrorKind::NotConnected && !out.is_empty() => 0,
+            Err(err) => {
+                return Err(EgressError::new(
+                    "egress.transport_unreachable",
+                    format!("failed to read egress response: {err}"),
+                ));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -179,11 +188,169 @@ impl EgressClient for VsockEgressClient {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     use ephemeral_ml_common::{EgressOkResponse, KmsDecryptRequest, S3PutObjectRequest};
+    use tokio::io::ReadBuf;
 
     use super::*;
+
+    /// A stream that accepts any write and answers reads from a fixed script.
+    /// Once the script is used up, a read reports end of stream.
+    struct ScriptedStream {
+        reads: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl ScriptedStream {
+        fn new(reads: Vec<io::Result<Vec<u8>>>) -> Self {
+            Self {
+                reads: reads.into(),
+            }
+        }
+    }
+
+    impl AsyncRead for ScriptedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.reads.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                }
+                Some(Err(err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn not_connected() -> io::Error {
+        // What the enclave kernel returns: ENOTCONN, "Transport endpoint is not connected".
+        io::Error::from_raw_os_error(107)
+    }
+
+    fn put_object_request() -> EgressRequest {
+        EgressRequest::S3PutObject(S3PutObjectRequest {
+            bucket: "customer-evidence".to_string(),
+            key: "bundles/one.bundle.tar.gz".to_string(),
+            body: b"bundle".to_vec(),
+            content_type: None,
+            kms_key_arn: None,
+            metadata: None,
+        })
+    }
+
+    fn kms_response() -> EgressResponse {
+        EgressResponse::Ok(EgressOkResponse::KmsDecrypt(
+            ephemeral_ml_common::KmsDecryptResponse {
+                plaintext: b"plaintext".to_vec(),
+            },
+        ))
+    }
+
+    async fn exchange(reads: Vec<io::Result<Vec<u8>>>) -> Result<EgressResponse, EgressError> {
+        send_request_over_stream(
+            ScriptedStream::new(reads),
+            put_object_request(),
+            4096,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    #[test]
+    fn os_error_107_is_not_connected() {
+        assert_eq!(not_connected().kind(), io::ErrorKind::NotConnected);
+    }
+
+    /// The parent answered in full and closed; the kernel reports the close as
+    /// "not connected" instead of end of stream. The answer must not be lost.
+    #[tokio::test]
+    async fn not_connected_after_a_complete_answer_is_the_end_of_the_stream() {
+        let answer = kms_response().to_cbor().unwrap();
+
+        let response = exchange(vec![Ok(answer), Err(not_connected())])
+            .await
+            .unwrap();
+
+        assert_eq!(response, kms_response());
+    }
+
+    /// The same when the answer arrives in several pieces.
+    #[tokio::test]
+    async fn not_connected_after_an_answer_in_pieces_is_the_end_of_the_stream() {
+        let answer = kms_response().to_cbor().unwrap();
+        let (first, second) = answer.split_at(answer.len() / 2);
+
+        let response = exchange(vec![
+            Ok(first.to_vec()),
+            Ok(second.to_vec()),
+            Err(not_connected()),
+        ])
+        .await
+        .unwrap();
+
+        assert_eq!(response, kms_response());
+    }
+
+    /// Nothing was received: the parent never answered, and that stays an error.
+    #[tokio::test]
+    async fn not_connected_before_any_answer_is_an_error() {
+        let err = exchange(vec![Err(not_connected())]).await.unwrap_err();
+
+        assert_eq!(err.code, "egress.transport_unreachable");
+    }
+
+    /// Part of an answer followed by the close is not an answer.
+    #[tokio::test]
+    async fn not_connected_after_half_an_answer_is_an_error() {
+        let answer = kms_response().to_cbor().unwrap();
+        let half = answer[..answer.len() / 2].to_vec();
+
+        let err = exchange(vec![Ok(half), Err(not_connected())])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, "egress.protocol");
+    }
+
+    /// Any other failure while reading is still a failure, whatever arrived before it.
+    #[tokio::test]
+    async fn another_read_error_after_a_complete_answer_is_an_error() {
+        let answer = kms_response().to_cbor().unwrap();
+
+        let err = exchange(vec![
+            Ok(answer),
+            Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+        ])
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code, "egress.transport_unreachable");
+    }
 
     #[tokio::test]
     async fn request_response_round_trip_over_duplex_stream() {
