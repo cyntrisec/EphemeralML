@@ -68,6 +68,71 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (norm(a) * norm(b))
 }
 
+const CONFIG_PATH: &str = "../test_assets/minilm/config.json";
+const WEIGHTS_PATH: &str = "../test_assets/minilm/model.safetensors";
+const TOKENIZER_PATH: &str = "../test_assets/minilm/tokenizer.json";
+
+/// The reference vectors and the weights they were computed from, or `None`
+/// where the weights are not present (the test then skips itself).
+fn reference_and_weights() -> Option<(ReferenceVectors, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+
+    if !Path::new(WEIGHTS_PATH).exists() {
+        // CI sets this so that a missing download cannot turn the check into
+        // a silent pass.
+        assert!(
+            std::env::var_os("EPHEMERALML_REQUIRE_MODEL_ASSETS").is_none(),
+            "EPHEMERALML_REQUIRE_MODEL_ASSETS is set, but {WEIGHTS_PATH} is missing \
+             (run scripts/download_model.sh)"
+        );
+        println!("Skipping test: model weights not found (run scripts/download_model.sh)");
+        return None;
+    }
+
+    let reference: ReferenceVectors =
+        serde_json::from_str(include_str!("fixtures/minilm_reference_vectors.json"))
+            .expect("reference vectors should parse");
+    assert!(
+        reference.cases.iter().any(|case| case.real_tokens < 16)
+            && reference.cases.iter().any(|case| case.real_tokens == 128),
+        "the cases should cover a short text and one that fills the token limit"
+    );
+
+    let weights = fs::read(WEIGHTS_PATH).expect("Failed to read weights");
+    assert_eq!(
+        hex::encode(Sha256::digest(&weights)),
+        reference.weights_sha256,
+        "the reference vectors were computed from the original all-MiniLM-L6-v2 weights; \
+         {WEIGHTS_PATH} is a different file"
+    );
+    Some((reference, weights))
+}
+
+fn assert_is_the_original_vector(case: &ReferenceCase, output: &[f32]) {
+    assert_eq!(output.len(), case.vector.len());
+
+    let largest_difference = output
+        .iter()
+        .zip(&case.vector)
+        .map(|(ours, original)| (ours - original).abs())
+        .fold(0.0f32, f32::max);
+    let cosine = cosine(output, &case.vector);
+    println!(
+        "{:>3} tokens: cosine {:.7}, largest difference {:.1e}: {:?}",
+        case.real_tokens,
+        cosine,
+        largest_difference,
+        case.text.chars().take(40).collect::<String>()
+    );
+
+    assert!(
+        cosine > 0.99999 && largest_difference < 1e-4,
+        "vector differs from the original model's for {:?}: cosine {cosine:.6}, \
+         largest difference {largest_difference:.2e}",
+        case.text
+    );
+}
+
 /// The vectors must be the original model's vectors, not merely vectors.
 ///
 /// `fixtures/minilm_reference_vectors.json` holds vectors computed by PyTorch
@@ -78,77 +143,53 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 /// 0.74 to these references on the short texts below.
 #[test]
 fn minilm_vectors_match_the_original_model() {
-    use sha2::{Digest, Sha256};
-
-    let config_path = "../test_assets/minilm/config.json";
-    let weights_path = "../test_assets/minilm/model.safetensors";
-    let tokenizer_path = "../test_assets/minilm/tokenizer.json";
-
-    if !Path::new(weights_path).exists() {
-        // CI sets this so that a missing download cannot turn the check into
-        // a silent pass.
-        assert!(
-            std::env::var_os("EPHEMERALML_REQUIRE_MODEL_ASSETS").is_none(),
-            "EPHEMERALML_REQUIRE_MODEL_ASSETS is set, but {weights_path} is missing \
-             (run scripts/download_model.sh)"
-        );
-        println!("Skipping test: model weights not found (run scripts/download_model.sh)");
+    let Some((reference, weights)) = reference_and_weights() else {
         return;
-    }
-
-    let reference: ReferenceVectors =
-        serde_json::from_str(include_str!("fixtures/minilm_reference_vectors.json"))
-            .expect("reference vectors should parse");
-
-    let weights = fs::read(weights_path).expect("Failed to read weights");
-    assert_eq!(
-        hex::encode(Sha256::digest(&weights)),
-        reference.weights_sha256,
-        "the reference vectors were computed from the original all-MiniLM-L6-v2 weights; \
-         {weights_path} is a different file"
-    );
+    };
 
     let engine = CandleInferenceEngine::new().expect("Failed to create engine");
     engine
         .register_model(
             "minilm-l6-v2",
-            &fs::read(config_path).expect("Failed to read config"),
+            &fs::read(CONFIG_PATH).expect("Failed to read config"),
             &weights,
-            &fs::read(tokenizer_path).expect("Failed to read tokenizer"),
+            &fs::read(TOKENIZER_PATH).expect("Failed to read tokenizer"),
         )
         .expect("Failed to register model");
-
-    assert!(
-        reference.cases.iter().any(|case| case.real_tokens < 16)
-            && reference.cases.iter().any(|case| case.real_tokens == 128),
-        "the cases should cover a short text and one that fills the token limit"
-    );
 
     for case in &reference.cases {
         let output = engine
             .execute_by_id("minilm-l6-v2", case.text.as_bytes())
             .expect("Inference failed");
-        assert_eq!(output.len(), case.vector.len());
+        assert_is_the_original_vector(case, &output);
+    }
+}
 
-        let largest_difference = output
-            .iter()
-            .zip(&case.vector)
-            .map(|(ours, original)| (ours - original).abs())
-            .fold(0.0f32, f32::max);
-        let cosine = cosine(&output, &case.vector);
-        println!(
-            "{:>3} tokens: cosine {:.7}, largest difference {:.1e}: {:?}",
-            case.real_tokens,
-            cosine,
-            largest_difference,
-            case.text.chars().take(40).collect::<String>()
-        );
+/// The helper behind `benchmark_baseline` has its own copy of the model call.
+/// It is the bare-metal side of the published enclave-against-bare-metal
+/// comparison, so it has to give the original model's vectors as well.
+#[test]
+fn baseline_helper_vectors_match_the_original_model() {
+    use candle_core::{DType, Device};
+    use candle_transformers::models::bert::{BertModel, Config};
+    use ephemeral_ml_common::inference::{bert_var_builder_from_safetensors, run_single_inference};
 
-        assert!(
-            cosine > 0.99999 && largest_difference < 1e-4,
-            "vector differs from the original model's for {:?}: cosine {cosine:.6}, \
-             largest difference {largest_difference:.2e}",
-            case.text
-        );
+    let Some((reference, weights)) = reference_and_weights() else {
+        return;
+    };
+
+    let device = Device::Cpu;
+    let config: Config =
+        serde_json::from_slice(&fs::read(CONFIG_PATH).expect("Failed to read config"))
+            .expect("Failed to parse config");
+    let (vb, _naming) = bert_var_builder_from_safetensors(weights, DType::F32, &device)
+        .expect("Failed to read the weights");
+    let model = BertModel::load(vb, &config).expect("Failed to build the model");
+    let tokenizer =
+        tokenizers::Tokenizer::from_file(TOKENIZER_PATH).expect("Failed to read tokenizer");
+
+    for case in &reference.cases {
+        let output = run_single_inference(&model, &tokenizer, &case.text, &device);
+        assert_is_the_original_vector(case, &output);
     }
 }
