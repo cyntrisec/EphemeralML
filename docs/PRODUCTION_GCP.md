@@ -127,8 +127,10 @@ Creates or updates:
   `EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true` if audit logging is managed centrally.
 
 The script ends with a check of the resulting state (provider condition, decrypt
-bindings, audit logs) and exits non-zero if it does not match. Decrypt permissions
-held by any other principal are reported as warnings.
+bindings, audit logs) and exits non-zero if it does not match. Other principals that
+hold the role `roles/cloudkms.cryptoKeyDecrypter` on this key are reported as
+warnings. The check does not see other roles that allow decryption, nor grants made
+on the key ring or the project; review those in the project's IAM policy.
 
 **Upgrading an existing setup.** Re-running the script applies the condition to the
 existing provider and, when a digest is given, removes the pool-wide decrypt binding
@@ -218,7 +220,12 @@ the `ephemeral-ml-client` program, and saves the receipt to
 `/tmp/ephemeralml-receipt.json.pubkey`. It needs the workload identity pool
 audience, which `setup-kms` saves to `.env.gcp`; `--allow-unpinned-audience`
 skips that pin, for development only.
-`--image-digest sha256:...` also pins the deployed container image.
+`--image-digest sha256:...` also pins the deployed container image. Use it for
+anything but a smoke test: the image digest is the only pin that says which code
+answers. Without it the client accepts any container that runs in Confidential
+Space in the pinned project and zone, also one that whoever controls the project
+has put in place of yours. The audience does not replace it: a workload chooses
+the audience of the token it asks for.
 
 Whatever the pins, the client accepts the workload's attestation token only when it
 names the production Confidential Space image (`dbgstat` `disabled-since-boot` and
