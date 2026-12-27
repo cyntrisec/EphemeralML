@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **AWS worker release `v1.7`**: the runbook, the README and the start script name `v1.7`, and the script pins the measurements of its enclave image. The script is now called `scripts/aws/start_customer_proxy_v17.sh`. The runbook says how to move from an earlier release.
+
 ## [0.3.0] - 2026-12-27
 
 **Upgrade both ends together.** The encrypted connection between a client or gateway and the enclave now uses `confidential-ml-transport` 0.7.0, and the version of its handshake changed. A client or gateway from before this release and an enclave from this one cannot open a session with each other, nor the other way round. An enclave image built from this release has new measurements, so pinned values (PCR0 to PCR2, the container image digest) have to be replaced as well.

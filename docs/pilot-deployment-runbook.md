@@ -1,7 +1,7 @@
 # Cyntrisec Pilot Deployment Runbook
 
 This is the canonical customer-facing AWS BYOC runbook for the Cluster A
-`v1.6` template distribution.
+`v1.7` template distribution.
 
 This runbook validates the AWS worker stack after the Cluster A release
 artifacts have been published and the signed worker template has been uploaded
@@ -11,7 +11,7 @@ from the branded `templates.cyntrisec.com` mirror.
 ## Prerequisites
 
 - AWS CLI authenticated into the pilot account.
-- A released tag such as `v1.6`.
+- A released tag such as `v1.7`.
 - `enclave-measurements.json` from the Cluster A image release workflow.
 - `worker-template.json` from the same release workflow, containing the S3
   template URL and optional S3 `versionId`.
@@ -26,7 +26,7 @@ CloudFormation launch URL. This validates the template itself, not only the OCI
 artifacts that the template later pulls during instance boot.
 
 ```bash
-TEMPLATE_BASE=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.6
+TEMPLATE_BASE=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml"
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml.sha256"
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml.cosign.bundle"
@@ -47,7 +47,7 @@ proxy startup, use the helper script instead of the manual Deploy and Run Proxy
 sections:
 
 ```bash
-bash scripts/aws/start_customer_proxy_v16.sh
+bash scripts/aws/start_customer_proxy_v17.sh
 ```
 
 On success, it writes state to `/tmp/<stack-name>/env.sh`, starts the local
@@ -59,8 +59,8 @@ the batch E2E command and the cleanup steps below.
    URL, or build a Quick Create link with the values below. (The website has no
    Deploy to AWS button.)
 2. Use these values:
-   - `templateURL=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.6/worker.yaml`
-   - `param_ReleaseTag=v1.6` or the template default `ReleaseTag=v1.6`
+   - `templateURL=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7/worker.yaml`
+   - `param_ReleaseTag=v1.7` or the template default `ReleaseTag=v1.7`
    - `param_EnclaveImageSha384=<from enclave-measurements.json>`
    - `param_EnclavePcr1Sha384=<from enclave-measurements.json>`
    - `param_EnclavePcr2Sha384=<from enclave-measurements.json>`
@@ -73,7 +73,7 @@ link, URL-encode the nested `?versionId=...` query string inside `templateURL`.
    - `AccessCIDR`
    - `ModelURI`
    - `EvidenceBucketName`
-   - `EvidenceReaderPrincipalArn` (only in templates released after `v1.6`, see below)
+   - `EvidenceReaderPrincipalArn` (optional, see below)
    - `RetentionDays`
    - `InstanceType`
 
@@ -83,23 +83,14 @@ the customer proxy's egress IP, VPN CIDR, or office CIDR. Do not use
 `0.0.0.0/0` for a pilot unless the account owner has explicitly accepted the
 resource-abuse risk.
 
-The published `v1.6` template has no `EvidenceReaderPrincipalArn` parameter.
-If you pass it, CloudFormation refuses the stack with
-`Parameters: [EvidenceReaderPrincipalArn] do not exist in the template`; leave
-it out with `v1.6`. With `v1.6`, bundles are read through the worker SSM
-presign path while the stack lives; to read them after the stack is deleted,
-give your reader an IAM policy that allows `s3:GetObject` on the retained
-bucket and `kms:Decrypt` on the retained evidence key (see
-[Clean Up](#clean-up) for what is retained).
-
-In templates released after `v1.6`, set `EvidenceReaderPrincipalArn` to the
-customer SOC/compliance IAM role that must be able to retrieve retained receipt
-bundles after the worker stack is deleted. The template grants that principal
-read access to `policy/*` and `bundles/*` plus KMS decrypt through S3 on the
-evidence key. If this is left empty, bundle download still works during the
-stack lifetime through the worker SSM presign path, but post-teardown
-re-verification from a Splunk `evidence_bundle_uri` can fail with
-`kms:Decrypt` `AccessDenied`.
+Set `EvidenceReaderPrincipalArn` to the customer SOC/compliance IAM role that
+must be able to retrieve retained receipt bundles after the worker stack is
+deleted. The template grants that principal read access to `policy/*` and
+`bundles/*` plus KMS decrypt through S3 on the evidence key. If this is left
+empty, bundle download still works during the stack lifetime through the worker
+SSM presign path, but post-teardown re-verification from a Splunk
+`evidence_bundle_uri` can fail with `kms:Decrypt` `AccessDenied`. The parameter
+is new: with a template up to `v1.6`, CloudFormation refuses it.
 
 4. Create the stack and wait for `CREATE_COMPLETE`.
 
@@ -108,23 +99,18 @@ the verified local template:
 
 ```bash
 aws cloudformation create-stack \
-  --stack-name cyntrisec-worker-v16 \
+  --stack-name cyntrisec-worker-v17 \
   --template-body file://worker.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameters \
     ParameterKey=AccessCIDR,ParameterValue=<customer-egress-cidr> \
     ParameterKey=ModelURI,ParameterValue=s3://<model-bucket>/<model-prefix> \
     ParameterKey=EvidenceBucketName,ParameterValue=<unique-evidence-bucket> \
+    ParameterKey=EvidenceReaderPrincipalArn,ParameterValue=arn:aws:iam::<account-id>:role/<soc-evidence-reader-role> \
     ParameterKey=RetentionDays,ParameterValue=90 \
     ParameterKey=EnclaveImageSha384,ParameterValue=<from enclave-measurements.json> \
     ParameterKey=EnclavePcr1Sha384,ParameterValue=<from enclave-measurements.json> \
     ParameterKey=EnclavePcr2Sha384,ParameterValue=<from enclave-measurements.json>
-```
-
-With a template released after `v1.6`, add the evidence reader:
-
-```bash
-    ParameterKey=EvidenceReaderPrincipalArn,ParameterValue=arn:aws:iam::<account-id>:role/<soc-evidence-reader-role>
 ```
 
 The stack smoke test only checks service liveness: both relay services active,
@@ -184,7 +170,7 @@ curl -fsS http://127.0.0.1:4000/health
 
 ## Inference Smoke
 
-The `cluster-a-v1.6` release image bundles MiniLM for stable first-release measurements, so the smoke uses the OpenAI-compatible embeddings endpoint:
+The `cluster-a-v1.7` release image bundles MiniLM for stable first-release measurements, so the smoke uses the OpenAI-compatible embeddings endpoint:
 
 ```bash
 curl -fsS http://127.0.0.1:4000/v1/embeddings \
@@ -239,7 +225,7 @@ bash scripts/aws/customer_openai_e2e.sh \
 This generates short-lived HTTPS bundle URLs through SSM and still performs the
 offline verification locally.
 
-`--include-chat` is optional. The current `cluster-a-v1.6` image is
+`--include-chat` is optional. The current `cluster-a-v1.7` image is
 embeddings-first, so an unsupported `/v1/chat/completions` response is accepted
 unless `--require-chat` is passed.
 
@@ -280,6 +266,23 @@ Expected verifier matrix:
 - `model_identity`: `Verified`
 - `gpu_attestation`: `NotApplicable` for the Nitro CPU pilot
 - `overall_confidential_ai`: `Verified`
+
+## Moving From `v1.6` Or Earlier
+
+Up to `v1.6` the proxy can hand an answer to the wrong request after a caller
+has disconnected (see the [changelog](../CHANGELOG.md), 0.3.0). Until you have
+moved, restart the proxy container (`docker restart <proxy-container>`) after
+every request that its caller gave up.
+
+A `v1.7` proxy and an older worker cannot open a session with each other, nor
+the other way round, so both have to be replaced. An update of an existing stack
+has not been tested. Install `v1.7` next to the old stack, with an evidence
+bucket of its own, start the `v1.7` proxy from the outputs of the new stack, and
+then delete the old one (see [Clean Up](#clean-up)). The old evidence bucket and
+its key stay.
+
+The vectors of the bundled MiniLM model have changed (see the changelog as
+well): embed stored texts again, do not mix old vectors with new ones.
 
 ## Clean Up
 
