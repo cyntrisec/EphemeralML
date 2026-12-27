@@ -10,6 +10,7 @@
 #   bash scripts/gcp/verify.sh --ip 203.0.113.10            # explicit IP
 #   bash scripts/gcp/verify.sh --image-digest sha256:...    # pin the deployed container image
 #   bash scripts/gcp/verify.sh --allow-unpinned-audience     # skip audience pin (dev only)
+#   bash scripts/gcp/verify.sh --allow-debug-image           # accept the Confidential Space debug image (dev only)
 # Env:
 #   EPHEMERALML_REQUIRE_AIR_V1_VERIFY=true|false            # fail if AIR v1 verify fails/missing (default false)
 #   EPHEMERALML_EXPECTED_IMAGE_DIGEST=sha256:...            # CS Launcher-JWT image identity pin
@@ -55,6 +56,7 @@ ZONE="${EPHEMERALML_GCP_ZONE:-us-central1-a}"
 IP=""
 GPU=false
 ALLOW_UNPINNED_AUDIENCE=false
+ALLOW_DEBUG_IMAGE=false
 EXPECTED_IMAGE_DIGEST="${EPHEMERALML_EXPECTED_IMAGE_DIGEST:-}"
 
 # Parse args
@@ -68,6 +70,7 @@ while [[ $# -gt 0 ]]; do
         --image-digest) EXPECTED_IMAGE_DIGEST="$2"; shift 2 ;;
         --gpu)     GPU=true; shift ;;
         --allow-unpinned-audience) ALLOW_UNPINNED_AUDIENCE=true; shift ;;
+        --allow-debug-image) ALLOW_DEBUG_IMAGE=true; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
@@ -206,6 +209,12 @@ if [[ -n "${EXPECTED_IMAGE_DIGEST}" ]]; then
 fi
 if [[ "${EPHEMERALML_ALLOW_UNPINNED_AUDIENCE:-}" == "true" ]]; then
     CLIENT_ENV+=("EPHEMERALML_INSECURE_ALLOW_UNPINNED=I_UNDERSTAND")
+fi
+# The client refuses a token of the Confidential Space debug image (deploy.sh
+# --debug), whose operator can log in to the machine. Development only.
+if $ALLOW_DEBUG_IMAGE; then
+    ui_warn "WARNING: --allow-debug-image passed. A Confidential Space debug image is accepted."
+    CLIENT_ENV+=("EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND")
 fi
 
 env "${CLIENT_ENV[@]}" \

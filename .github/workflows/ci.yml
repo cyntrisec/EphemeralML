@@ -60,6 +60,8 @@ jobs:
         env:
           EPHEMERALML_REQUIRE_MODEL_ASSETS: '1'
       - run: cargo test --no-default-features --features gcp -p ephemeral-ml-enclave
+      # The client's checks of the Confidential Space token are behind this feature.
+      - run: cargo test --no-default-features --features gcp -p ephemeral-ml-client
 
   mock-gate:
     name: Mock gate (no mock in default build)

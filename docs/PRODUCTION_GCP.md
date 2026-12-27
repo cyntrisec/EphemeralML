@@ -216,6 +216,15 @@ audience, which `setup-kms` saves to `.env.gcp`; `--allow-unpinned-audience`
 skips that pin, for development only.
 `--image-digest sha256:...` also pins the deployed container image.
 
+Whatever the pins, the client accepts the workload's attestation token only when it
+names the production Confidential Space image (`dbgstat` `disabled-since-boot` and
+the `STABLE` support attribute) on an Intel TDX machine (`hwmodel` `GCP_INTEL_TDX`).
+A deployment made with `deploy.sh --debug` is therefore refused; for development,
+`verify.sh --allow-debug-image` (which sets
+`EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND` for the client) accepts the debug
+image. When Google ends the support of an image version, the image loses `STABLE`
+and clients refuse it: deploy again, which takes the current image of the family.
+
 Expected output: `Inference succeeded: 384 floats returned`, and a signed receipt.
 
 ## Step 8: Verify Receipt
@@ -306,7 +315,7 @@ For production deployments, verify each layer of data destruction:
 | DEK | Automatic (`Zeroizing<Vec<u8>>`) | Included in legacy cleanup-event receipt metadata |
 | Inference buffers | Best-effort owned-buffer cleanup where ownership permits; request bytes are not independently proven erased | Included in legacy cleanup-event receipt metadata when emitted; not AIR v1 proof |
 | CVM termination | Run `teardown.sh` | `gcloud compute instances list` shows no instance |
-| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh; the KMS provider condition rejects tokens from the debug image |
+| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh; the KMS provider condition and the client reject tokens from the debug image |
 | Cloud Logging | Production deployments should avoid plaintext/debug logging; do not rely on logs as a data-deletion boundary | Verify Cloud Logging sinks and container stdout/stderr do not contain prompts, outputs, keys, or PHI |
 | GCS artifacts | Delete after deployment if model rotation is not needed | `gsutil rm -r gs://BUCKET/models/` |
 
@@ -315,7 +324,10 @@ not the debug image (`confidential-space-debug`). The debug image enables SSH an
 Logging of container output, which may expose inference data. With the provider
 condition set by `setup_kms.sh`, a workload on the debug image cannot obtain the model
 key; deploying on the debug image for troubleshooting therefore needs a separate test
-key and model.
+key and model. The client refuses the token of a debug image as well, unless it is
+started with `EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND`; that matters for
+deployments whose model does not come through the key (`--model-source local` or
+`gcs`).
 
 The legacy `destroy_evidence` field is useful for reporting cleanup actions, but it is
 not cryptographic proof of deletion and is not part of frozen AIR v1.
