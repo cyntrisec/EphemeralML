@@ -116,6 +116,13 @@ Creates or updates:
   holds for a machine of another type: `deploy.sh` starts Intel TDX machines, and the
   condition does not leave that to the deployment. The condition names an image
   family and a machine type; it holds no measurement of the machine.
+
+  The provider accepts one audience, the pool audience
+  (`//iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/providers/ephemeralml-tdx`).
+  The workload asks for a token with that audience only to exchange it for the
+  model key. The token that it shows to its clients carries another audience,
+  `ephemeralml-transport:` followed by the pool audience, and the provider refuses
+  it. Do not add that audience to the provider: every client receives such a token.
 - Decrypt permission on the key:
   - with `--image-digest`: only for
     `principalSet://iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/attribute.image_digest/<DIGEST>`;
@@ -219,7 +226,11 @@ the `ephemeral-ml-client` program, and saves the receipt to
 `/tmp/ephemeralml-receipt.json` with its public key in
 `/tmp/ephemeralml-receipt.json.pubkey`. It needs the workload identity pool
 audience, which `setup-kms` saves to `.env.gcp`; `--allow-unpinned-audience`
-skips that pin, for development only.
+skips that pin, for development only. The client expects the server's token to
+carry the transport audience made from that value (`ephemeralml-transport:`
+followed by the pool audience), not the pool audience itself: a token with the
+pool audience is the one that opens the model key, and a server before 0.3.0
+showed it to its clients. Such a server is refused, with or without the pin.
 `--image-digest sha256:...` also pins the deployed container image. Use it for
 anything but a smoke test: the image digest is the only pin that says which code
 answers. Without it the client accepts any container that runs in Confidential
@@ -365,7 +376,7 @@ not cryptographic proof of deletion and is not part of frozen AIR v1.
 | `EPHEMERALML_GCS_BUCKET` | gcs/gcs-kms | GCS bucket name |
 | `EPHEMERALML_GCP_MODEL_PREFIX` | gcs/gcs-kms | GCS path prefix |
 | `EPHEMERALML_GCP_KMS_KEY` | gcs-kms | Cloud KMS key resource name |
-| `EPHEMERALML_GCP_WIP_AUDIENCE` | gcs-kms | WIP audience for STS exchange |
+| `EPHEMERALML_GCP_WIP_AUDIENCE` | Confidential Space, gcs-kms | WIP audience. Used as it is for the STS exchange (gcs-kms). The attestation token shown to clients carries `ephemeralml-transport:` followed by it. |
 | `EPHEMERALML_EXPECTED_MODEL_HASH` | gcs/gcs-kms | SHA-256 of plaintext weights |
 | `EPHEMERALML_MODEL_SIGNING_PUBKEY` | Yes for `gcs`/`gcs-kms` | Ed25519 public key (hex, 64 chars) for signed manifest verification. Unsigned models require `EPHEMERALML_ALLOW_UNSIGNED_MODELS=I_UNDERSTAND` and are PoC-only. |
 | `EPHEMERALML_LOG_FORMAT` | Optional | Set to `json` for structured JSON logs |

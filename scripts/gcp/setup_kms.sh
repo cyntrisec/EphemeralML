@@ -149,6 +149,9 @@ case "${POOL_STATE}" in
 esac
 
 # 3. OIDC provider: Confidential Space production image only
+# The provider accepts the pool audience and no other. The workload shows its
+# clients a token with another audience ("ephemeralml-transport:" followed by the
+# pool audience). Never list that one here: every client receives such a token.
 echo "[3/6] OIDC provider for Confidential Space (production image only)..."
 PROVIDER_FLAGS=(
     --issuer-uri="${ISSUER}"
