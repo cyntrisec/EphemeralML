@@ -215,7 +215,7 @@ Successful run shows:
 2. Attestation verification succeeded (with document hash)
 3. Health check passed
 4. Inference complete (~78ms enclave execution for MiniLM-L6-v2; ~118ms host E2E in current evidence)
-5. Embedding output (384 dimensions, L2 norm ~7.3)
+5. Embedding output (384 dimensions; the host also prints the first values and the L2 norm)
 6. Signed attestation receipt with PCR measurements
 7. `receipt.cbor` and `attestation.cbor` persisted for offline verification
 8. Offline legacy + AIR v1 verification passes, and the trust-center upload path accepts the AWS AIR receipt

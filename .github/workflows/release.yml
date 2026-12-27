@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+  # Rehearsal: builds everything and publishes nothing. Run it before a tag is pushed.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,37 +29,31 @@ jobs:
             target: x86_64-unknown-linux-gnu
             use_cross: false
             vendor_openssl: false
-            build_orchestrator: true
           - name: linux-arm64
             os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             use_cross: true
             vendor_openssl: true
-            build_orchestrator: false
           - name: linux-amd64-musl
             os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
             use_cross: true
             vendor_openssl: true
-            build_orchestrator: false
           - name: linux-arm64-musl
             os: ubuntu-22.04
             target: aarch64-unknown-linux-musl
             use_cross: true
             vendor_openssl: true
-            build_orchestrator: false
           - name: darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             use_cross: false
             vendor_openssl: false
-            build_orchestrator: false
           - name: darwin-amd64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             use_cross: false
             vendor_openssl: true
-            build_orchestrator: false
     steps:
       - uses: actions/checkout@v6
 
@@ -105,23 +101,15 @@ jobs:
             cargo build --release --target ${{ matrix.target }} --no-default-features -p ephemeral-ml-compliance
           fi
 
-      - name: Build orchestrator binary (no mock features)
-        if: matrix.build_orchestrator
-        run: cargo build --release --target ${{ matrix.target }} --no-default-features -p ephemeral-ml-enclave --bin ephemeralml-orchestrator
-
       - name: Package release tarball
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME//\//-}"
           DIST="ephemeralml-${TAG}-${{ matrix.name }}"
-          mkdir -p "${DIST}/bin" "${DIST}/scripts/gcp"
+          mkdir -p "${DIST}/bin" "${DIST}/scripts/gcp" "${DIST}/scripts/lib"
 
           cp "target/${{ matrix.target }}/release/ephemeralml"           "${DIST}/bin/"
           cp "target/${{ matrix.target }}/release/ephemeralml-verify"    "${DIST}/bin/"
           cp "target/${{ matrix.target }}/release/ephemeralml-compliance" "${DIST}/bin/"
-
-          if [ "${{ matrix.build_orchestrator }}" = "true" ]; then
-            cp "target/${{ matrix.target }}/release/ephemeralml-orchestrator" "${DIST}/bin/"
-          fi
 
           cp scripts/gcp/mvp_gpu_e2e.sh   "${DIST}/scripts/gcp/"
           cp scripts/gcp/deploy.sh         "${DIST}/scripts/gcp/"
@@ -129,6 +117,14 @@ jobs:
           cp scripts/gcp/teardown.sh       "${DIST}/scripts/gcp/"
           cp scripts/gcp/verify.sh         "${DIST}/scripts/gcp/"
           cp scripts/gcp/package_model.sh  "${DIST}/scripts/gcp/"
+          cp scripts/gcp/lib.sh            "${DIST}/scripts/gcp/"
+          cp scripts/lib/ui.sh             "${DIST}/scripts/lib/"
+
+          # Every helper file that a packaged script loads has to be packaged too.
+          grep -ho '^source "${SCRIPT_DIR}/[^"]*"' "${DIST}"/scripts/gcp/*.sh | cut -d/ -f2- | tr -d '"' | sort -u |
+            while read -r helper; do
+              test -f "${DIST}/scripts/gcp/${helper}" || { echo "not in the archive: ${helper}" >&2; exit 1; }
+            done
 
           cp QUICKSTART.md "${DIST}/"
           cp LICENSE        "${DIST}/" 2>/dev/null || true
@@ -141,6 +137,7 @@ jobs:
         with:
           name: release-${{ matrix.name }}
           path: ephemeralml-*.tar.gz
+          if-no-files-found: error
 
   docker:
     name: Build & Push Docker Image
@@ -149,24 +146,31 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Log in to GHCR
+        if: github.event_name == 'push'
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A rehearsal runs from a branch, and a branch name may contain a slash, which an image tag cannot.
+      - name: Image tag
+        id: image-tag
+        run: echo "tag=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push GCP image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.gcp
-          push: true
+          push: ${{ github.event_name == 'push' }}
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.image-tag.outputs.tag }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
 
   release:
     name: Create GitHub Release
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs: [build, docker]
     steps:

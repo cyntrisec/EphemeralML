@@ -262,6 +262,13 @@ pub struct EmbeddingData {
     pub object: &'static str,
     pub embedding: Vec<f32>,
     pub index: usize,
+    /// Receipt details of this input. Set only when the request carried several
+    /// inputs and metadata JSON is enabled: each input is a separate inference
+    /// with its own receipt, and the response-level metadata and headers can
+    /// describe only one of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_ephemeralml")]
+    pub metadata: Option<EphemeralMetadata>,
 }
 
 // ---------------------------------------------------------------------------

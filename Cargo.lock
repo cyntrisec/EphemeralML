@@ -1282,9 +1282,9 @@ dependencies = [
 
 [[package]]
 name = "confidential-ml-pipeline"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4d139da87399592a11d7726da992b67a52bce80c91db796967c28d7dca2c9a"
+checksum = "2dbd9a780b7dc508dc030c65e06c722b221ee1544a34b168bd5bc9b8f3b51b84"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1302,9 +1302,9 @@ dependencies = [
 
 [[package]]
 name = "confidential-ml-transport"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "376bfce7813564dce83be3a089d1895435b3e59cd1027622982f90137fad1b74"
+checksum = "233fd040add60af777c34be404a2321ff3ee8ca4524d3e873cab08f85750bf53"
 dependencies = [
  "async-trait",
  "aws-nitro-enclaves-nsm-api 0.4.0",
@@ -1932,7 +1932,7 @@ checksum = "c7f84e12ccf0a7ddc17a6c41c93326024c42920d7ee630d04950e6926645c0fe"
 
 [[package]]
 name = "ephemeral-ml-client"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1954,6 +1954,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tracing-subscriber",
@@ -1964,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeral-ml-common"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1992,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeral-ml-compliance"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ciborium",
@@ -2034,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeral-ml-enclave"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2064,6 +2065,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tar",
  "tokenizers 0.22.2",
  "tokio",
@@ -2077,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeral-ml-host"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2126,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeralml-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2159,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "ephemeralml-verifier-api"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

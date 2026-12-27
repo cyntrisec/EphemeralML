@@ -220,6 +220,201 @@ async fn local_proxy_worker_egress_bundle_e2e() {
     egress_task.abort();
 }
 
+/// The storage stub and the worker behind one gateway.
+struct LocalStack {
+    worker_addr: SocketAddr,
+    backend: Arc<CapturingAwsBackend>,
+    worker_task: tokio::task::JoinHandle<()>,
+    egress_task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalStack {
+    /// `None` where loopback sockets are not permitted.
+    async fn start(test: &str) -> Option<Self> {
+        let (egress_addr, backend, egress_task) = match start_relay_egress_stub().await {
+            Ok(parts) => parts,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping {test}: loopback bind not permitted: {err}");
+                return None;
+            }
+            Err(err) => panic!("failed to start relay-egress stub: {err}"),
+        };
+        let (worker_addr, worker_task) = match start_worker(egress_addr).await {
+            Ok(parts) => parts,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping {test}: loopback bind not permitted: {err}");
+                egress_task.abort();
+                return None;
+            }
+            Err(err) => panic!("failed to start worker: {err}"),
+        };
+        Some(Self {
+            worker_addr,
+            backend,
+            worker_task,
+            egress_task,
+        })
+    }
+
+    fn stop(self) {
+        self.worker_task.abort();
+        self.egress_task.abort();
+    }
+}
+
+fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).map(|value| value.to_str().unwrap())
+}
+
+/// Each input of an embeddings request is a separate inference with its own
+/// receipt and its own stored bundle. The response used to name only the last
+/// one; every item must name its own.
+#[tokio::test]
+async fn several_embedding_inputs_each_name_their_own_receipt() {
+    let Some(stack) =
+        LocalStack::start("several_embedding_inputs_each_name_their_own_receipt").await
+    else {
+        return;
+    };
+
+    let app = test_router_with(stack.worker_addr, "chat,embeddings", true);
+    let response = app
+        .oneshot(json_request(
+            "/v1/embeddings",
+            serde_json::json!({
+                "model": "text-embedding-3-small",
+                "input": ["first text", "second text", "third text"]
+            }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    let body = body_json(response).await;
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 3);
+
+    let stored = stack.backend.s3_requests.lock().unwrap().clone();
+    assert_eq!(stored.len(), 3, "one bundle is stored per input");
+
+    let mut receipt_ids = std::collections::BTreeSet::new();
+    for (index, item) in data.iter().enumerate() {
+        assert_eq!(item["index"], index);
+        let meta = &item["_ephemeralml"];
+        receipt_ids.insert(
+            meta["receipt_id"]
+                .as_str()
+                .expect("each item names its receipt")
+                .to_string(),
+        );
+        assert!(meta["air_v1_receipt_b64"].is_string());
+        // The i-th item names the bundle stored for the i-th input.
+        assert_eq!(
+            meta["bundle_url"],
+            format!("s3://customer-evidence/{}", stored[index].key)
+        );
+        assert_eq!(
+            meta["bundle_sha256"],
+            hex::encode(Sha256::digest(&stored[index].body))
+        );
+    }
+    assert_eq!(receipt_ids.len(), 3, "the three receipts are different");
+
+    // The headers and the response-level metadata still describe one receipt,
+    // the last, and now say that there are three.
+    assert_eq!(header(&headers, "x-cyntrisec-receipt-count"), Some("3"));
+    assert_eq!(header(&headers, "x-ephemeralml-receipt-count"), Some("3"));
+    assert_eq!(
+        header(&headers, "x-cyntrisec-bundle-url"),
+        data[2]["_ephemeralml"]["bundle_url"].as_str()
+    );
+    assert_eq!(
+        body["_ephemeralml"]["receipt_id"],
+        data[2]["_ephemeralml"]["receipt_id"]
+    );
+
+    stack.stop();
+}
+
+/// One input: the response keeps the shape it always had.
+#[tokio::test]
+async fn single_embedding_input_keeps_the_response_shape() {
+    let Some(stack) = LocalStack::start("single_embedding_input_keeps_the_response_shape").await
+    else {
+        return;
+    };
+
+    let app = test_router_with(stack.worker_addr, "chat,embeddings", true);
+    let response = app
+        .oneshot(json_request(
+            "/v1/embeddings",
+            serde_json::json!({ "model": "text-embedding-3-small", "input": "only text" }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    let body = body_json(response).await;
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 1);
+    assert!(
+        data[0].get("_ephemeralml").is_none(),
+        "one input: its receipt is the response-level one, not repeated per item"
+    );
+    assert!(body["_ephemeralml"]["receipt_id"].is_string());
+    assert!(header(&headers, "x-cyntrisec-receipt-count").is_none());
+    assert_eq!(
+        header(&headers, "x-cyntrisec-bundle-url"),
+        body["_ephemeralml"]["bundle_url"].as_str()
+    );
+
+    stack.stop();
+}
+
+/// Metadata JSON switched off (the default): the body stays free of receipt
+/// details, and the count header tells a header-only caller that the receipt
+/// headers describe the last of several.
+#[tokio::test]
+async fn several_embedding_inputs_without_metadata_json_report_the_count() {
+    let Some(stack) =
+        LocalStack::start("several_embedding_inputs_without_metadata_json_report_the_count").await
+    else {
+        return;
+    };
+
+    let app = test_router_with(stack.worker_addr, "chat,embeddings", false);
+    let response = app
+        .oneshot(json_request(
+            "/v1/embeddings",
+            serde_json::json!({
+                "model": "text-embedding-3-small",
+                "input": ["first text", "second text"]
+            }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    let body = body_json(response).await;
+    let data = body["data"].as_array().expect("data array");
+    assert_eq!(data.len(), 2);
+    assert!(body.get("_ephemeralml").is_none());
+    assert!(data.iter().all(|item| item.get("_ephemeralml").is_none()));
+
+    let stored = stack.backend.s3_requests.lock().unwrap().clone();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(header(&headers, "x-cyntrisec-receipt-count"), Some("2"));
+    assert_eq!(
+        header(&headers, "x-cyntrisec-bundle-url"),
+        Some(format!("s3://customer-evidence/{}", stored[1].key).as_str())
+    );
+
+    stack.stop();
+}
+
 async fn start_relay_egress_stub() -> std::io::Result<(
     SocketAddr,
     Arc<CapturingAwsBackend>,
@@ -296,6 +491,14 @@ async fn start_worker(
 }
 
 fn test_router(worker_addr: SocketAddr) -> axum::Router {
+    test_router_with(worker_addr, "chat", true)
+}
+
+fn test_router_with(
+    worker_addr: SocketAddr,
+    model_capabilities: &str,
+    include_metadata_json: bool,
+) -> axum::Router {
     let config = GatewayConfig {
         backend_addr: worker_addr.to_string(),
         default_model: "stage-0".to_string(),
@@ -304,9 +507,9 @@ fn test_router(worker_addr: SocketAddr) -> axum::Router {
         host: "127.0.0.1".to_string(),
         port: 0,
         request_timeout_secs: 5,
-        include_metadata_json: true,
+        include_metadata_json,
         receipt_header_full: false,
-        model_capabilities: "chat".to_string(),
+        model_capabilities: model_capabilities.to_string(),
         embedding_backend_addr: None,
         embedding_model: None,
         reconnect_enabled: false,

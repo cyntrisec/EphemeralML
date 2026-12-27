@@ -216,8 +216,9 @@ EphemeralML defaults to **fail-closed** for all security-sensitive settings. Pro
 |---------|---------|-------------|-----------------|
 | Raw-TDX MRTD peer pinning | Required (`EPHEMERALML_EXPECTED_MRTD`) | `EPHEMERALML_REQUIRE_MRTD=false` | Client-side measurement verification for the non-CS raw-TDX envelope path; it is not applied to a CS Launcher JWT |
 | CS Launcher-JWT identity | Audience required by default; image/project/zone pins are configurable | Explicit unpinned-audience development override | Signed Confidential Space workload identity; production clients should pin audience, image digest, project, and zone |
+| CS image and machine type | Production Confidential Space image (`dbgstat` `disabled-since-boot`, `STABLE` support attribute) on an Intel TDX machine (`hwmodel` `GCP_INTEL_TDX`) | `EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND` accepts the debug image; the machine type is always checked | Whether the client talks to a workload whose operator can log in to the machine, and whether the token names the hardware that the platform label `cs-tdx` claims |
 | `--synthetic` flag | Rejected in release builds | Debug builds only | Entire attestation stack uses fake quotes |
-| KMS IAM binding | Image digest condition required | `--allow-broad-binding` in `setup_kms.sh` | Which containers can decrypt model keys |
+| KMS IAM binding | Decrypt only for the pinned image digest; provider accepts only the production Confidential Space image without debug, on an Intel TDX machine, in this project | `--allow-broad-binding` in `setup_kms.sh` (any image, provider condition still applies) | Which containers can decrypt model keys |
 
 **Transport attestation vs KMS attestation**: These are separate trust anchors. The Launcher JWT is Confidential Space evidence used for KMS/WIP policy and, through `CsTransportAttestationBridge`, for the SecureChannel handshake in CS containers where configfs-tsm is not exposed. Non-CS TDX deployments can use configfs-tsm quotes. An `EPHEMERALML_EXPECTED_MRTD` value is evaluated only for that raw-TDX quote path, not for a `cs-tdx` Launcher-JWT envelope.
 

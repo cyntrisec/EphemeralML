@@ -73,7 +73,7 @@ link, URL-encode the nested `?versionId=...` query string inside `templateURL`.
    - `AccessCIDR`
    - `ModelURI`
    - `EvidenceBucketName`
-   - `EvidenceReaderPrincipalArn`
+   - `EvidenceReaderPrincipalArn` (only in templates released after `v1.6`, see below)
    - `RetentionDays`
    - `InstanceType`
 
@@ -83,13 +83,23 @@ the customer proxy's egress IP, VPN CIDR, or office CIDR. Do not use
 `0.0.0.0/0` for a pilot unless the account owner has explicitly accepted the
 resource-abuse risk.
 
-Set `EvidenceReaderPrincipalArn` to the customer SOC/compliance IAM role that
-must be able to retrieve retained receipt bundles after the worker stack is
-deleted. The template grants that principal read access to `policy/*` and
-`bundles/*` plus KMS decrypt through S3 on the evidence key. If this is left
-empty, bundle download still works during the stack lifetime through the worker
-SSM presign path, but post-teardown re-verification from a Splunk
-`evidence_bundle_uri` can fail with `kms:Decrypt` `AccessDenied`.
+The published `v1.6` template has no `EvidenceReaderPrincipalArn` parameter.
+If you pass it, CloudFormation refuses the stack with
+`Parameters: [EvidenceReaderPrincipalArn] do not exist in the template`; leave
+it out with `v1.6`. With `v1.6`, bundles are read through the worker SSM
+presign path while the stack lives; to read them after the stack is deleted,
+give your reader an IAM policy that allows `s3:GetObject` on the retained
+bucket and `kms:Decrypt` on the retained evidence key (see
+[Clean Up](#clean-up) for what is retained).
+
+In templates released after `v1.6`, set `EvidenceReaderPrincipalArn` to the
+customer SOC/compliance IAM role that must be able to retrieve retained receipt
+bundles after the worker stack is deleted. The template grants that principal
+read access to `policy/*` and `bundles/*` plus KMS decrypt through S3 on the
+evidence key. If this is left empty, bundle download still works during the
+stack lifetime through the worker SSM presign path, but post-teardown
+re-verification from a Splunk `evidence_bundle_uri` can fail with
+`kms:Decrypt` `AccessDenied`.
 
 4. Create the stack and wait for `CREATE_COMPLETE`.
 
@@ -105,17 +115,26 @@ aws cloudformation create-stack \
     ParameterKey=AccessCIDR,ParameterValue=<customer-egress-cidr> \
     ParameterKey=ModelURI,ParameterValue=s3://<model-bucket>/<model-prefix> \
     ParameterKey=EvidenceBucketName,ParameterValue=<unique-evidence-bucket> \
-    ParameterKey=EvidenceReaderPrincipalArn,ParameterValue=arn:aws:iam::<account-id>:role/<soc-evidence-reader-role> \
     ParameterKey=RetentionDays,ParameterValue=90 \
     ParameterKey=EnclaveImageSha384,ParameterValue=<from enclave-measurements.json> \
     ParameterKey=EnclavePcr1Sha384,ParameterValue=<from enclave-measurements.json> \
     ParameterKey=EnclavePcr2Sha384,ParameterValue=<from enclave-measurements.json>
 ```
 
+With a template released after `v1.6`, add the evidence reader:
+
+```bash
+    ParameterKey=EvidenceReaderPrincipalArn,ParameterValue=arn:aws:iam::<account-id>:role/<soc-evidence-reader-role>
+```
+
 The stack smoke test only checks service liveness: both relay services active,
 the enclave watchdog active, one running enclave, and TCP 443 listening.
 `CREATE_COMPLETE` does not mean the worker can serve inference. Full inference
 validation happens below.
+
+The stack also creates three CloudWatch log groups, `/cyntrisec/<stack-name>/relay`,
+`relay-egress` and `enclave`. This release does not ship logs to them: they
+stay empty, and the services write to the instance's journal only.
 
 For v1 operator debugging, use SSM and journald on the instance instead of SSH:
 
@@ -261,6 +280,110 @@ Expected verifier matrix:
 - `model_identity`: `Verified`
 - `gpu_attestation`: `NotApplicable` for the Nitro CPU pilot
 - `overall_confidential_ai`: `Verified`
+
+## Clean Up
+
+Deleting the stack removes the worker instance, its network and its roles. By
+design it does **not** remove what holds your evidence:
+
+- the evidence bucket (`EvidenceBucketName`) with every stored policy and
+  receipt bundle, in all object versions;
+- the evidence key and the model key in KMS;
+- the three log groups (empty in this release).
+
+Write down what the stack owns before you delete it; the list is gone with the
+stack:
+
+```bash
+STACK_NAME=<stack-name>
+aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
+  --query "StackResources[?ResourceType=='AWS::S3::Bucket' || ResourceType=='AWS::KMS::Key' || ResourceType=='AWS::Logs::LogGroup'].[ResourceType,PhysicalResourceId]" \
+  --output text | tee "retained-${STACK_NAME}.txt"
+```
+
+Then stop the local proxy and delete the stack:
+
+```bash
+docker rm -f <proxy-container>
+aws cloudformation delete-stack --stack-name "$STACK_NAME"
+aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+```
+
+### Keeping the evidence
+
+Nothing more to do. The evidence key must stay for as long as the bundles have
+to be readable: objects in the bucket are encrypted with it, and without the
+key nobody can read them. You pay for the stored objects and for the two KMS
+keys.
+
+The bucket's lifecycle rule expires a bundle `RetentionDays` after it was
+written. The bucket is versioned, so expiry hides the bundle behind a delete
+marker; the stored version stays, and is billed, until that version is deleted.
+
+Once the worker is gone, the SSM presign path is gone with it. Bundles are then
+read directly from the bucket, by an identity that may read the bucket and
+decrypt through S3 with the evidence key: the role named in
+`EvidenceReaderPrincipalArn`, or an identity of the account whose IAM policy
+allows `s3:GetObject` on the bucket and `kms:Decrypt` on the evidence key (the
+key policy delegates to the account's IAM policies).
+
+### Removing a test installation completely
+
+This destroys every receipt bundle of the installation and cannot be undone.
+Download any bundle you still need first. Take the names from
+`retained-<stack-name>.txt`, not from memory.
+
+1. Empty and delete the evidence bucket. The bucket is versioned, so every
+   version and delete marker has to go. The S3 console does this with **Empty**
+   followed by **Delete**. From the command line (needs `jq`):
+
+   ```bash
+   (
+     set -euo pipefail
+     STACK_NAME=<stack-name>
+     EVIDENCE_BUCKET=<the AWS::S3::Bucket name from retained-<stack-name>.txt>
+
+     # Refuse any bucket that is not the one recorded for this stack.
+     awk -v bucket="$EVIDENCE_BUCKET" \
+       '$1 == "AWS::S3::Bucket" && $2 == bucket { found = 1 } END { exit !found }' \
+       "retained-${STACK_NAME}.txt" \
+       || { echo "not the evidence bucket of ${STACK_NAME}: '${EVIDENCE_BUCKET}'" >&2; exit 1; }
+
+     work="$(mktemp -d)"
+     while :; do
+       # One page: at most 1000 versions and delete markers.
+       aws s3api list-object-versions --bucket "$EVIDENCE_BUCKET" --no-paginate \
+         --query '{Objects: [Versions,DeleteMarkers][][].{Key:Key,VersionId:VersionId}, Quiet: `true`}' \
+         --output json > "$work/page.json"
+       [ "$(jq '.Objects | length' "$work/page.json")" -gt 0 ] || break
+       failed="$(aws s3api delete-objects --bucket "$EVIDENCE_BUCKET" \
+         --delete "file://$work/page.json" --query 'length(Errors || `[]`)' --output text)"
+       [ "$failed" = "0" ] \
+         || { echo "$failed objects could not be deleted; stopping" >&2; exit 1; }
+     done
+     aws s3api delete-bucket --bucket "$EVIDENCE_BUCKET"
+   )
+   ```
+
+   If the stack was created with `EnableObjectLock=true`, objects cannot be
+   deleted before their retention ends unless your identity holds
+   `s3:BypassGovernanceRetention` and passes `--bypass-governance-retention`.
+   That is what Object Lock is for; the bucket then stays until the retention
+   has passed.
+
+2. Schedule the two KMS keys for deletion. AWS waits at least seven days and
+   the keys can be restored during that time; after it, anything encrypted
+   with them is unreadable for good.
+
+   ```bash
+   aws kms schedule-key-deletion --key-id <AWS::KMS::Key id from retained-<stack-name>.txt> --pending-window-in-days 7
+   ```
+
+3. Delete the log groups listed in `retained-<stack-name>.txt`:
+
+   ```bash
+   aws logs delete-log-group --log-group-name <AWS::Logs::LogGroup name from retained-<stack-name>.txt>
+   ```
 
 ## Evidence To Save
 

@@ -52,8 +52,9 @@ pub use receipt_signing::{
 };
 
 pub use transport_types::{
-    cs_attestation_challenge, tdx_reportdata_binding, ConnectionState, CsTransportAttestation,
-    EphemeralUserData, CS_TDX_PLATFORM,
+    cs_attestation_challenge, cs_transport_audience, is_cs_transport_audience,
+    tdx_reportdata_binding, ConnectionState, CsTransportAttestation, EphemeralUserData,
+    CS_AUDIENCE_MAX_BYTES, CS_TDX_PLATFORM, CS_TRANSPORT_AUDIENCE_PREFIX,
 };
 
 pub use util::{api_key_matches, compute_full_jitter_backoff, constant_time_eq, estimate_tokens};

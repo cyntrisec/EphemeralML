@@ -79,6 +79,7 @@ values, state transitions, K8s/ECS probe mapping, and operator actions.
 | `x-ephemeralml-receipt-present` | `true` or `false` — whether an AIR v1 receipt was produced |
 | `x-ephemeralml-receipt-sha256` | SHA-256 of the receipt, when present |
 | `x-ephemeralml-model-manifest-sha256` | SHA-256 of the model manifest, when available |
+| `x-ephemeralml-receipt-count` | Number of receipts behind this response. Sent only when the request carried several inputs (see [Several inputs in one embeddings request](#several-inputs-in-one-embeddings-request)) |
 
 The full receipt is **not** sent in headers by default (proxy/LB header-size
 limits are typically 4-8 KB, and receipts can exceed this). To opt in:
@@ -107,6 +108,24 @@ Set `EPHEMERALML_INCLUDE_METADATA_JSON=true` to add `_ephemeralml` to response b
   }
 }
 ```
+
+### Several inputs in one embeddings request
+
+Each input of a `/v1/embeddings` request is a separate inference with its own
+receipt (and its own stored bundle, where bundles are emitted). The receipt
+headers and the response-level `_ephemeralml` object describe one receipt: that
+of the **last** input. When a request carries more than one input:
+
+- `x-ephemeralml-receipt-count` (also `x-cyntrisec-receipt-count`) gives the
+  number of receipts, so a caller that reads only headers knows they describe
+  the last of several;
+- with JSON metadata enabled, every item of `data` carries its own
+  `_ephemeralml` object with the same fields as above, which ties each vector
+  to its receipt.
+
+A response to a single input is unchanged. To get every receipt from headers
+alone, send one input per request. An empty string as input is refused with
+`400`.
 
 ### Model Semantics
 
@@ -283,7 +302,14 @@ See [`docs/DEPLOY.md`](docs/DEPLOY.md) for a production deployment guide
 - **Single backend connection** — the gateway maintains one `SecureChannel` to the backend
   (plus optionally one to a dedicated embedding backend).
   Concurrent requests are serialized through a mutex. For production throughput,
-  run multiple gateway instances behind a load balancer.
+  run multiple gateway instances behind a load balancer, each with a backend of its
+  own: a backend in direct mode serves one gateway at a time, and the next one waits
+  until the first has disconnected.
+- **Requests cannot be cancelled in the backend** — a backend in direct mode finishes
+  what it has started. When a caller disconnects, the next caller's turn comes after
+  that. When a request takes longer than `EPHEMERALML_REQUEST_TIMEOUT_SECS`, the
+  gateway opens a new connection, and the backend answers it once it is done with the
+  old request.
 - **Token counts are approximate** (`chars/4` heuristic, not a real tokenizer).
 - **No model routing** — all requests go to the configured `EPHEMERALML_DEFAULT_MODEL`
   (embeddings go to `EPHEMERALML_EMBEDDING_BACKEND_ADDR` when set).
@@ -299,6 +325,9 @@ See [`docs/DEPLOY.md`](docs/DEPLOY.md) for a production deployment guide
   Request handlers also trigger instant reconnect via `Notify`. All reconnect
   attempts are bounded by a 5 s connect timeout to avoid blocking request
   handlers. Disable with `EPHEMERALML_RECONNECT_ENABLED=false`.
+  With `CYNTRISEC_WORKER_CHANNEL=secure` there are no liveness probes: a worker
+  that went away in silence is noticed by the next request, and the background
+  task then reconnects in the same way.
 - **PHI-safe logging** — prompts/outputs never logged; only request IDs, model, latency, receipt presence.
 
 ## Architecture

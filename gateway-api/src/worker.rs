@@ -21,6 +21,7 @@ use confidential_ml_transport::{
     AttestationVerifier as TransportAttestationVerifier, Error as TransportError,
     ExpectedMeasurements, Message, MockProvider, SecureChannel, SessionConfig,
 };
+use ephemeral_ml_client::connection::connect;
 use ephemeral_ml_client::secure_client::{InferenceHandlerInput, InferenceHandlerOutput};
 use ephemeral_ml_client::{
     InferenceResult, ModelIdentity, ModelManifest, SecureClient, SecureEnclaveClient,
@@ -31,7 +32,7 @@ use ephemeral_ml_common::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{GatewayConfig, WorkerChannelKind};
@@ -307,6 +308,33 @@ pub struct SecureChannelTransport {
     request_timeout: Duration,
 }
 
+/// One request-and-answer exchange on the worker connection.
+///
+/// The worker's answers carry no request number: the answer to a request is
+/// the next message on the connection. That pairing holds only while every
+/// request that was sent is also answered and the answer read. So unless
+/// `answered` is set, dropping this guard closes the connection and the next
+/// request opens a new one.
+///
+/// It covers errors and timeouts, and also the future that drives the
+/// exchange being dropped part-way. That is what happens when the HTTP caller
+/// disconnects while the worker is still computing: without this, the answer
+/// to the abandoned request would be read as the answer to the next caller.
+struct WorkerExchange<'a> {
+    transport: &'a SecureChannelTransport,
+    channel: tokio::sync::MutexGuard<'a, Option<SecureChannel<TcpStream>>>,
+    answered: bool,
+}
+
+impl Drop for WorkerExchange<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            *self.channel = None;
+            self.transport.mark_channel_dead();
+        }
+    }
+}
+
 enum BackendCall {
     Generate {
         text: Zeroizing<String>,
@@ -333,17 +361,17 @@ impl HttpBackendChannel {
         }
     }
 
-    async fn ensure_connected(&self) -> Result<(), WorkerChannelError> {
+    /// Wait for the caller's turn and make sure that there is a connection.
+    async fn connected_client(
+        &self,
+    ) -> Result<OwnedMutexGuard<SecureEnclaveClient>, WorkerChannelError> {
         use std::sync::atomic::Ordering;
-        if self.connected.load(Ordering::Acquire) {
-            return Ok(());
+        let mut client = Arc::clone(&self.client).lock_owned().await;
+        if self.connected.load(Ordering::Acquire) && client.has_channel() {
+            return Ok(client);
         }
 
-        let mut client = self.client.lock().await;
-        if self.connected.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
+        self.connected.store(false, Ordering::Release);
         tokio::time::timeout(
             CONNECT_TIMEOUT,
             client.establish_channel(&self.backend_addr),
@@ -362,15 +390,7 @@ impl HttpBackendChannel {
             backend = %self.backend_addr,
             "Worker channel established"
         );
-        Ok(())
-    }
-
-    fn mark_disconnected_if_transport_error(&self, err: &str) {
-        if is_transport_error(err) {
-            self.connected
-                .store(false, std::sync::atomic::Ordering::Release);
-            self.reconnect_notify.notify_one();
-        }
+        Ok(client)
     }
 }
 
@@ -424,7 +444,7 @@ impl SecureChannelTransport {
 
         self.clear_attested_state().await;
 
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.backend_addr))
+        let connect = tokio::time::timeout(CONNECT_TIMEOUT, connect(&self.backend_addr))
             .await
             .map_err(|_| {
                 WorkerChannelError::transport_unreachable(
@@ -471,12 +491,17 @@ impl SecureChannelTransport {
             ))
         })?;
 
+        // All of it under the channel lock. A request that finds the old
+        // connection gone marks it dead under the same lock, and must not take
+        // away the receipt key of the connection that is just being set up.
+        let mut current = self.channel.lock().await;
         if let Ok(mut guard) = self.receipt_signing_pubkey.write() {
             *guard = Some(hex::encode(worker_user_data.receipt_signing_pubkey));
         }
-        *self.channel.lock().await = Some(channel);
+        *current = Some(channel);
         self.connected.store(true, Ordering::Release);
         self.attestation_verified.store(true, Ordering::Release);
+        drop(current);
         tracing::info!(
             backend = %self.backend_addr,
             model_id = %worker_user_data.model_id,
@@ -538,10 +563,29 @@ impl SecureChannelTransport {
                     backend = %self.backend_addr,
                     "secure worker channel failed; reconnecting and retrying request once"
                 );
-                self.clear_attested_state().await;
                 self.send_worker_request_once(req_bytes).await
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Wait for the request's turn on an attested connection.
+    ///
+    /// The request before this one may have closed the connection, because its
+    /// caller left or because it failed. Nothing of this request has been sent
+    /// yet, so that is no failure of this request: it opens a new connection.
+    async fn start_exchange(&self) -> Result<WorkerExchange<'_>, WorkerChannelError> {
+        loop {
+            self.ensure_attested_channel().await?;
+            let channel = self.channel.lock().await;
+            if channel.is_some() {
+                return Ok(WorkerExchange {
+                    transport: self,
+                    channel,
+                    answered: false,
+                });
+            }
+            self.mark_channel_dead();
         }
     }
 
@@ -549,80 +593,44 @@ impl SecureChannelTransport {
         &self,
         req_bytes: Bytes,
     ) -> Result<InferenceHandlerOutput, WorkerChannelError> {
-        self.ensure_attested_channel().await?;
-
-        let mut channel_guard = self.channel.lock().await;
-        let send_result = {
-            let channel = channel_guard.as_mut().ok_or_else(|| {
-                WorkerChannelError::transport_unreachable(
-                    &self.backend_addr,
-                    "channel missing after preflight",
-                )
-            })?;
-            channel.send(req_bytes).await
-        };
-        if let Err(err) = send_result {
-            *channel_guard = None;
-            self.mark_channel_dead();
-            return Err(WorkerChannelError::transport_unreachable(
+        // Until `answered` is set, leaving this function by any route closes
+        // the connection: an error, a timeout, or this future being dropped
+        // because the HTTP caller went away. See `WorkerExchange`.
+        let mut exchange = self.start_exchange().await?;
+        let channel = exchange.channel.as_mut().ok_or_else(|| {
+            WorkerChannelError::transport_unreachable(
                 &self.backend_addr,
-                err,
-            ));
-        }
+                "channel missing after preflight",
+            )
+        })?;
 
-        let response_bytes = {
-            let channel = channel_guard.as_mut().ok_or_else(|| {
-                WorkerChannelError::transport_unreachable(
-                    &self.backend_addr,
-                    "channel missing after send",
-                )
-            })?;
-            loop {
-                let recv = tokio::time::timeout(self.request_timeout, channel.recv()).await;
-                let msg = match recv {
-                    Ok(Ok(msg)) => msg,
-                    Ok(Err(err)) => {
-                        break Err(WorkerChannelError::transport_unreachable(
-                            &self.backend_addr,
-                            err,
-                        ));
-                    }
-                    Err(_) => {
-                        break Err(WorkerChannelError::timeout(
-                            "worker inference timed out".to_string(),
-                        ));
-                    }
-                };
-                match msg {
-                    Message::Heartbeat => continue,
-                    Message::Data(bytes) => break Ok(bytes),
-                    other => {
-                        break Err(WorkerChannelError::protocol(format!(
-                            "unexpected worker message: {other:?}"
-                        )));
-                    }
+        channel
+            .send(req_bytes)
+            .await
+            .map_err(|err| WorkerChannelError::transport_unreachable(&self.backend_addr, err))?;
+
+        let response_bytes = loop {
+            let msg = tokio::time::timeout(self.request_timeout, channel.recv())
+                .await
+                .map_err(|_| WorkerChannelError::timeout("worker inference timed out".to_string()))?
+                .map_err(|err| {
+                    WorkerChannelError::transport_unreachable(&self.backend_addr, err)
+                })?;
+            match msg {
+                Message::Heartbeat => continue,
+                Message::Data(bytes) => break bytes,
+                other => {
+                    return Err(WorkerChannelError::protocol(format!(
+                        "unexpected worker message: {other:?}"
+                    )));
                 }
             }
         };
-        let response_bytes = match response_bytes {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                *channel_guard = None;
-                self.mark_channel_dead();
-                return Err(err);
-            }
-        };
 
-        let response: WorkerResponse = match serde_json::from_slice(&response_bytes) {
-            Ok(response) => response,
-            Err(e) => {
-                *channel_guard = None;
-                self.mark_channel_dead();
-                return Err(WorkerChannelError::protocol(format!(
-                    "decode WorkerResponse: {e}"
-                )));
-            }
-        };
+        let response: WorkerResponse = serde_json::from_slice(&response_bytes)
+            .map_err(|e| WorkerChannelError::protocol(format!("decode WorkerResponse: {e}")))?;
+        exchange.answered = true;
+
         match response {
             WorkerResponse::Ok(output) => Ok(*output),
             WorkerResponse::Err(err) => Err(WorkerChannelError::inference(format!(
@@ -661,19 +669,28 @@ impl SecureChannelWorker {
 #[async_trait]
 impl WorkerChannel for HttpBackendChannel {
     async fn establish(&self) -> Result<(), WorkerChannelError> {
-        self.ensure_connected().await
+        self.connected_client().await.map(drop)
     }
 
     async fn inference(
         &self,
         req: InferenceHandlerInput,
     ) -> Result<InferenceHandlerOutput, WorkerChannelError> {
+        use std::sync::atomic::Ordering;
         let (model_id, call) = normalize_inference_request(req)?;
 
-        self.ensure_connected().await?;
+        let mut client = self.connected_client().await?;
+        let connected = Arc::clone(&self.connected);
+        let reconnect_notify = Arc::clone(&self.reconnect_notify);
+        let request_timeout = self.request_timeout;
 
-        let result = {
-            let mut client = self.client.lock().await;
+        // The server behind this connection talks to one client at a time and
+        // cannot stop computing a request. When a caller leaves, giving up its
+        // connection would lock the gateway out until the server is done with
+        // the request. So the exchange runs in a task of its own: it goes on
+        // without the caller, the answer is read and dropped, and the next
+        // caller finds the connection in order.
+        let exchange = tokio::spawn(async move {
             let backend_call = async {
                 match call {
                     BackendCall::Generate { text, max_tokens } => {
@@ -692,22 +709,29 @@ impl WorkerChannel for HttpBackendChannel {
                     }
                 }
             };
-            tokio::time::timeout(self.request_timeout, backend_call).await
-        };
-
-        match result {
-            Ok(Ok(result)) => Ok(inference_output_from_result(result)),
-            Ok(Err(e)) => {
-                let err = e.to_string();
-                self.mark_disconnected_if_transport_error(&err);
-                Err(WorkerChannelError::inference(err))
+            let result = tokio::time::timeout(request_timeout, backend_call).await;
+            if !client.has_channel() {
+                connected.store(false, Ordering::Release);
+                reconnect_notify.notify_one();
             }
-            Err(_) => {
-                self.connected
-                    .store(false, std::sync::atomic::Ordering::Release);
-                self.reconnect_notify.notify_one();
-                Err(WorkerChannelError::timeout(
-                    "worker inference timed out".to_string(),
+            result
+        });
+
+        match exchange.await {
+            Ok(Ok(Ok(result))) => Ok(inference_output_from_result(result)),
+            Ok(Ok(Err(e))) => Err(WorkerChannelError::inference(e.to_string())),
+            Ok(Err(_)) => Err(WorkerChannelError::timeout(
+                "worker inference timed out".to_string(),
+            )),
+            Err(e) => {
+                // Without the panic message: it could quote the request.
+                tracing::error!(
+                    backend = %self.backend_addr,
+                    panicked = e.is_panic(),
+                    "worker exchange ended without a result"
+                );
+                Err(WorkerChannelError::inference(
+                    "worker exchange ended without a result".to_string(),
                 ))
             }
         }
@@ -743,6 +767,7 @@ impl WorkerChannel for HttpBackendChannel {
                 object: "embedding",
                 embedding: output.output_tensor,
                 index,
+                metadata: None,
             });
         }
 
@@ -839,6 +864,7 @@ impl WorkerChannel for SecureChannelTransport {
                 object: "embedding",
                 embedding: output.output_tensor,
                 index: data.len(),
+                metadata: None,
             });
         }
         Ok(EmbeddingResponse {
@@ -939,16 +965,6 @@ fn f32_tensor_from_le_bytes(bytes: &[u8]) -> Result<Vec<f32>, WorkerChannelError
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect())
-}
-
-fn is_transport_error(err: &str) -> bool {
-    err.contains("Transport error")
-        || err.contains("Network error")
-        || err.contains("Send failed")
-        || err.contains("Recv failed")
-        || err.contains("Channel not established")
-        || err.contains("connection reset")
-        || err.contains("broken pipe")
 }
 
 pub fn expected_measurements_from_policy_path(
@@ -1090,6 +1106,7 @@ mod tests {
                     object: "embedding",
                     embedding: vec![1.0, 2.0],
                     index: 0,
+                    metadata: None,
                 }],
                 model: req.model.clone(),
                 usage: Usage {

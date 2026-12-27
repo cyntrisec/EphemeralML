@@ -53,8 +53,15 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+      # The MiniLM vector test needs the weights; without them it would skip.
+      - name: Prepare model
+        run: bash scripts/download_model.sh
       - run: cargo test --workspace --features mock
+        env:
+          EPHEMERALML_REQUIRE_MODEL_ASSETS: '1'
       - run: cargo test --no-default-features --features gcp -p ephemeral-ml-enclave
+      # The client's checks of the Confidential Space token are behind this feature.
+      - run: cargo test --no-default-features --features gcp -p ephemeral-ml-client
 
   mock-gate:
     name: Mock gate (no mock in default build)
@@ -233,6 +240,10 @@ jobs:
           shellcheck scripts/trust-center-drift-check.sh
       - name: Deploy metadata regression test
         run: bash scripts/test_deploy_metadata.sh
+      - name: Worker template regression test
+        run: |
+          shellcheck scripts/aws/test_worker_template.sh
+          bash scripts/aws/test_worker_template.sh
 
   release-gate:
     name: Release Gate (GCP)

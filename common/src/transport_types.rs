@@ -248,6 +248,37 @@ pub struct CsTransportAttestation {
 /// Expected platform string for Confidential Space TDX attestation envelopes.
 pub const CS_TDX_PLATFORM: &str = "cs-tdx";
 
+/// Prefix of the audience of the Launcher token that a Confidential Space
+/// server shows to its clients in the transport handshake.
+pub const CS_TRANSPORT_AUDIENCE_PREFIX: &str = "ephemeralml-transport:";
+
+/// Longest audience that the Confidential Space token endpoint accepts, in bytes.
+pub const CS_AUDIENCE_MAX_BYTES: usize = 512;
+
+/// Audience of the Launcher token that a Confidential Space server shows to
+/// its clients in the transport handshake.
+///
+/// The server asks the Launcher for tokens for two different readers. One
+/// token goes to Google's Security Token Service in exchange for access to the
+/// model key; its audience is the workload identity pool audience. The other is
+/// shown to every client that connects. A token that a client can obtain must
+/// not be good for that exchange, so the two never share an audience: the
+/// handshake token carries the value returned here, which no workload identity
+/// pool provider accepts unless an operator lists it there by hand.
+///
+/// `wip_audience` is the workload identity pool audience of the deployment
+/// (`EPHEMERALML_GCP_WIP_AUDIENCE` on the server, `EPHEMERALML_EXPECTED_AUDIENCE`
+/// on the client): server and client derive the handshake audience from the
+/// value that the operator already configures.
+pub fn cs_transport_audience(wip_audience: &str) -> String {
+    format!("{CS_TRANSPORT_AUDIENCE_PREFIX}{wip_audience}")
+}
+
+/// True when `audience` is one that [`cs_transport_audience`] produces.
+pub fn is_cs_transport_audience(audience: &str) -> bool {
+    audience.starts_with(CS_TRANSPORT_AUDIENCE_PREFIX)
+}
+
 impl CsTransportAttestation {
     /// Create a new CS transport attestation envelope.
     ///
@@ -658,6 +689,57 @@ mod tests {
             vec![0xDD; 32], // different nonce
         );
         assert_ne!(att1.document_hash().unwrap(), att2.document_hash().unwrap());
+    }
+
+    /// The audience of the handshake token is never the audience that the
+    /// token service accepts for the model key, in any of the forms the
+    /// service takes for a provider.
+    #[test]
+    fn test_cs_transport_audience_is_not_the_pool_audience() {
+        let pool = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/ephemeralml-pool/providers/ephemeralml-tdx";
+        let transport = cs_transport_audience(pool);
+        assert_eq!(transport, format!("ephemeralml-transport:{pool}"));
+        assert!(is_cs_transport_audience(&transport));
+        assert_ne!(transport, pool);
+        assert_ne!(transport, format!("https:{pool}"));
+        assert_ne!(transport, "https://sts.googleapis.com");
+        for accepted_by_the_token_service in [
+            pool,
+            &format!("https:{pool}"),
+            "https://sts.googleapis.com",
+            "",
+        ] {
+            assert!(
+                !is_cs_transport_audience(accepted_by_the_token_service),
+                "{accepted_by_the_token_service:?} must not count as a transport audience"
+            );
+        }
+    }
+
+    /// Two deployments do not share a handshake audience.
+    #[test]
+    fn test_cs_transport_audience_keeps_the_deployment() {
+        let a = cs_transport_audience(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a",
+        );
+        let b = cs_transport_audience(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/b",
+        );
+        assert_ne!(a, b);
+    }
+
+    /// The longest pool audience Google allows still gives an audience the
+    /// token endpoint takes: project numbers have at most 19 digits, pool and
+    /// provider ids at most 32 characters.
+    #[test]
+    fn test_cs_transport_audience_fits_the_token_endpoint() {
+        let longest = format!(
+            "//iam.googleapis.com/projects/{}/locations/global/workloadIdentityPools/{}/providers/{}",
+            "9".repeat(19),
+            "p".repeat(32),
+            "q".repeat(32)
+        );
+        assert!(cs_transport_audience(&longest).len() <= CS_AUDIENCE_MAX_BYTES);
     }
 
     #[test]

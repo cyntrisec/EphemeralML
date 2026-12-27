@@ -4,7 +4,7 @@
 # Usage:
 #   bash scripts/gcp/deploy.sh                     # CPU production image (no SSH)
 #   bash scripts/gcp/deploy.sh --gpu                # GPU image (a3-highgpu-1g, H100 CC, Spot research mode)
-#   bash scripts/gcp/deploy.sh --debug              # debug image (SSH enabled)
+#   bash scripts/gcp/deploy.sh --debug              # debug image (SSH enabled; development only)
 #   bash scripts/gcp/deploy.sh --benchmark          # expose development-only warm-path timing metadata
 #   bash scripts/gcp/deploy.sh --skip-build         # skip Docker build/push (image already in AR)
 #   bash scripts/gcp/deploy.sh --tag v1.0           # custom image tag
@@ -424,6 +424,8 @@ ui_blank
 if $DEBUG; then
     ui_info "SSH:  gcloud compute ssh ${INSTANCE_NAME} --zone=${ZONE} --project=${PROJECT}"
     ui_info "Logs: gcloud compute ssh ${INSTANCE_NAME} --zone=${ZONE} --project=${PROJECT} --command='sudo journalctl -u tee-container-runner -f'"
+    ui_warn "Debug image: the key setup of setup_kms.sh does not release the model key to it,"
+    ui_warn "and the client refuses its token unless it is told to accept a debug image."
 fi
 ui_blank
 if $GPU; then
@@ -433,4 +435,8 @@ else
     ui_info "Note: The container takes ~30-60s to start after the VM is RUNNING."
 fi
 ui_blank
-ui_info "Next: bash scripts/gcp/verify.sh"
+if $DEBUG; then
+    ui_info "Next: bash scripts/gcp/verify.sh --allow-debug-image"
+else
+    ui_info "Next: bash scripts/gcp/verify.sh"
+fi

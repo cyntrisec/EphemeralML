@@ -1,17 +1,7 @@
+use crate::client_queue::ClientQueue;
 use confidential_ml_pipeline::{PipelineError, StageConfig, StageExecutor, StageRuntime};
 use std::collections::BTreeMap;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-/// Maximum retries for accepting control connections.
-/// Health checks, port scanners, and other non-handshake TCP connections
-/// are tolerated and retried.
-const MAX_ACCEPT_RETRIES: usize = 50;
-
-/// Base delay for exponential backoff between accept retries (milliseconds).
-const ACCEPT_RETRY_BASE_DELAY_MS: u64 = 100;
-
-/// Maximum delay between accept retries (milliseconds).
-const ACCEPT_RETRY_MAX_DELAY_MS: u64 = 5000;
 
 /// Maximum size for inference input payloads (16 MB).
 const MAX_INPUT_PAYLOAD_SIZE: usize = 16 * 1024 * 1024;
@@ -166,9 +156,11 @@ struct DirectTimingsUs {
 /// Intended for GCP smoke / E2E testing where a client connects with
 /// `SecureChannel::connect_with_attestation()` on a single port.
 ///
-/// The server stays alive after each client session closes and accepts the
-/// next connection on the same listener. This is required for real pilot
+/// The server stays alive after each client session closes and serves the
+/// next client on the same listener. This is required for real pilot
 /// flows where multiple sequential clients connect to the same workload.
+/// A failed handshake does not end the server, however many there are, and
+/// neither does a client that is gone when its answer is ready.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_direct_tcp<A: crate::AttestationProvider + Send + Sync>(
     engine: crate::CandleInferenceEngine,
@@ -198,94 +190,63 @@ pub async fn run_direct_tcp<A: crate::AttestationProvider + Send + Sync>(
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     println!("[direct] Listening on {}", listen_addr);
+    let mut clients = ClientQueue::new(listener);
     let mut receipt_key = receipt_key;
 
     loop {
-        // Accept-retry loop: tolerate malformed connections (health checks, probes)
-        let mut channel = {
-            let mut last_err = None;
-            let mut result = None;
-            for attempt in 0..MAX_ACCEPT_RETRIES {
-                let (stream, peer) = listener.accept().await?;
-                stream.set_nodelay(true).ok();
+        // Tolerate connections that do not complete the handshake (health
+        // checks that send something, port scanners, clients that gave up).
+        let mut channel = loop {
+            let (stream, peer) = clients.next().await?;
 
-                // Server attestation mode: anonymous-ingress.
-                //
-                // Clients are not in enclaves and cannot provide attestation.
-                // The enclave accepts any client that completes the handshake.
-                // Trust is asymmetric: the client verifies the enclave, but
-                // not vice versa.
-                //
-                // Future: a "mutual" mode (SecurityProfile::Production with
-                // expected_measurements) would enable enclave-to-enclave
-                // pipeline channels. Not wired yet — requires measurement
-                // propagation from deployment config.
-                //
-                // Controlled by EPHEMERALML_SERVER_ATTESTATION_MODE env var.
-                // Currently only "anonymous-ingress" is supported.
-                let server_mode = std::env::var("EPHEMERALML_SERVER_ATTESTATION_MODE")
-                    .unwrap_or_else(|_| "anonymous-ingress".to_string());
-                if server_mode != "anonymous-ingress" {
-                    tracing::warn!(
-                        "EPHEMERALML_SERVER_ATTESTATION_MODE={server_mode:?} is not yet \
-                         supported (mutual mode requires expected_measurements wiring). \
-                         Using anonymous-ingress."
-                    );
-                }
-                tracing::info!(
-                    "Server attestation mode: anonymous-ingress \
-                     (client measurements NOT verified)"
+            // Server attestation mode: anonymous-ingress.
+            //
+            // Clients are not in enclaves and cannot provide attestation.
+            // The enclave accepts any client that completes the handshake.
+            // Trust is asymmetric: the client verifies the enclave, but
+            // not vice versa.
+            //
+            // Future: a "mutual" mode (SecurityProfile::Production with
+            // expected_measurements) would enable enclave-to-enclave
+            // pipeline channels. Not wired yet — requires measurement
+            // propagation from deployment config.
+            //
+            // Controlled by EPHEMERALML_SERVER_ATTESTATION_MODE env var.
+            // Currently only "anonymous-ingress" is supported.
+            let server_mode = std::env::var("EPHEMERALML_SERVER_ATTESTATION_MODE")
+                .unwrap_or_else(|_| "anonymous-ingress".to_string());
+            if server_mode != "anonymous-ingress" {
+                tracing::warn!(
+                    "EPHEMERALML_SERVER_ATTESTATION_MODE={server_mode:?} is not yet \
+                     supported (mutual mode requires expected_measurements wiring). \
+                     Using anonymous-ingress."
                 );
-                let config = SessionConfig::builder()
-                    .security_profile(
-                        confidential_ml_transport::session::SecurityProfile::Development,
-                    )
-                    .build()
-                    .map_err(|err| {
-                        ephemeral_ml_common::EphemeralError::ConfigurationError(format!(
-                            "failed to build direct server session config: {err}"
-                        ))
-                    })?;
-                match SecureChannel::accept_with_attestation(
-                    stream,
-                    transport_provider,
-                    transport_verifier,
-                    config,
-                )
-                .await
-                {
-                    Ok(ch) => {
-                        println!("[direct] Secure channel established with {}", peer);
-                        result = Some(ch);
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[direct] Malformed connection from {} (attempt {}/{}): {}",
-                            peer,
-                            attempt + 1,
-                            MAX_ACCEPT_RETRIES,
-                            e,
-                        );
-                        last_err = Some(e);
-                        // Exponential backoff to limit resource exhaustion from rapid probes
-                        let delay = std::cmp::min(
-                            ACCEPT_RETRY_BASE_DELAY_MS * (1 << attempt.min(6)),
-                            ACCEPT_RETRY_MAX_DELAY_MS,
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                    }
-                }
             }
-            match result {
-                Some(ch) => ch,
-                None => {
-                    return Err(format!(
-                        "max accept retries exhausted: {}",
-                        last_err.map(|e| e.to_string()).unwrap_or_default()
-                    )
-                    .into());
+            tracing::info!(
+                "Server attestation mode: anonymous-ingress \
+                 (client measurements NOT verified)"
+            );
+            let config = SessionConfig::builder()
+                .security_profile(confidential_ml_transport::session::SecurityProfile::Development)
+                .build()
+                .map_err(|err| {
+                    ephemeral_ml_common::EphemeralError::ConfigurationError(format!(
+                        "failed to build direct server session config: {err}"
+                    ))
+                })?;
+            match SecureChannel::accept_with_attestation(
+                stream,
+                transport_provider,
+                transport_verifier,
+                config,
+            )
+            .await
+            {
+                Ok(ch) => {
+                    println!("[direct] Secure channel established with {}", peer);
+                    break ch;
                 }
+                Err(e) => eprintln!("[direct] Malformed connection from {}: {}", peer, e),
             }
         };
 
@@ -310,7 +271,7 @@ pub async fn run_direct_tcp<A: crate::AttestationProvider + Send + Sync>(
         println!("[direct] Ready for inference requests");
 
         // Request loop for one secure session. When it closes, go back to
-        // accept() so the direct-mode workload can serve the next client.
+        // the queue so the direct-mode workload can serve the next client.
         loop {
             let msg = match channel.recv().await {
                 Ok(m) => m,
@@ -392,9 +353,13 @@ pub async fn run_direct_tcp<A: crate::AttestationProvider + Send + Sync>(
                         &receipt_issuer,
                     ) {
                         Ok(result) => {
-                            channel
+                            if let Err(send_err) = channel
                                 .send(Bytes::copy_from_slice(&result.response_json))
-                                .await?;
+                                .await
+                            {
+                                eprintln!("[direct] Failed to send response: {}", send_err);
+                                break;
+                            }
                             println!(
                                 "[direct] Response sent: {} floats, {}ms, seq={}",
                                 result.n_floats, result.exec_ms, result.sequence,
@@ -765,12 +730,13 @@ fn handle_direct_request<A: crate::AttestationProvider>(
     })
 }
 
-/// Start a pipeline stage worker using TCP with accept-retry resilience.
+/// Start a pipeline stage worker using TCP.
 ///
-/// Binds control and data_in listeners, then runs an accept-retry loop
-/// for the control phase to tolerate malformed connections (e.g. Docker
-/// health checks or load-balancer probes). Once a real orchestrator
-/// connection completes the handshake, proceeds to the data phase.
+/// Binds control and data_in listeners, then takes control connections until
+/// one completes the control phase. Malformed ones (e.g. Docker health checks
+/// or load-balancer probes) are tolerated, however many there are. Once a real
+/// orchestrator connection completes the handshake, proceeds to the data phase.
+/// The control port goes on answering health checks until the stage ends.
 pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     executor: E,
     config: StageConfig,
@@ -791,52 +757,22 @@ pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     let retry_policy = config.tcp_retry_policy.clone();
     let mut runtime = StageRuntime::new(executor, config);
 
-    // Accept-retry loop: tolerate malformed connections (TCP health checks,
-    // port scanners, load-balancer probes) that fail during SecureChannel
-    // handshake. Only transport/IO errors trigger retry; protocol/stage
+    // Tolerate malformed connections (TCP health checks, port scanners,
+    // load-balancer probes) that fail during SecureChannel handshake. Only
+    // transport/IO errors move on to the next connection; protocol/stage
     // errors propagate immediately.
-    let control_result = {
-        let mut last_err = None;
-        let mut result = None;
-        for attempt in 0..MAX_ACCEPT_RETRIES {
-            let (ctrl_stream, ctrl_peer) =
-                ctrl_listener.accept().await.map_err(PipelineError::Io)?;
-            ctrl_stream.set_nodelay(true).ok();
-
-            match runtime
-                .run_control_phase(ctrl_stream, provider, verifier)
-                .await
-            {
-                Ok(r) => {
-                    result = Some(r);
-                    break;
-                }
-                Err(e @ PipelineError::Transport(_) | e @ PipelineError::Io(_)) => {
-                    eprintln!(
-                        "[server] Malformed connection from {} (attempt {}/{}): {}",
-                        ctrl_peer,
-                        attempt + 1,
-                        MAX_ACCEPT_RETRIES,
-                        e,
-                    );
-                    last_err = Some(e);
-                    // Exponential backoff to limit resource exhaustion
-                    let delay = std::cmp::min(
-                        ACCEPT_RETRY_BASE_DELAY_MS * (1 << attempt.min(6)),
-                        ACCEPT_RETRY_MAX_DELAY_MS,
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                }
-                Err(e) => return Err(e),
+    let mut orchestrators = ClientQueue::new(ctrl_listener);
+    let control_result = loop {
+        let (ctrl_stream, ctrl_peer) = orchestrators.next().await.map_err(PipelineError::Io)?;
+        match runtime
+            .run_control_phase(ctrl_stream, provider, verifier)
+            .await
+        {
+            Ok(r) => break r,
+            Err(e @ PipelineError::Transport(_) | e @ PipelineError::Io(_)) => {
+                eprintln!("[server] Malformed connection from {}: {}", ctrl_peer, e);
             }
-        }
-        match result {
-            Some(r) => r,
-            None => {
-                return Err(last_err.unwrap_or_else(|| {
-                    PipelineError::Protocol("max control-accept retries exhausted".to_string())
-                }))
-            }
+            Err(e) => return Err(e),
         }
     };
 

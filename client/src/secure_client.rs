@@ -146,6 +146,19 @@ pub trait SecureClient {
     ) -> Result<InferenceResult>;
 }
 
+/// One answered request, with the timing of both directions.
+struct Exchange {
+    response: bytes::Bytes,
+    request_timing: Option<ChannelTiming>,
+    response_timing: Option<ChannelTiming>,
+}
+
+fn channel_not_established() -> ClientError {
+    ClientError::Client(EphemeralError::InvalidInput(
+        "Channel not established".to_string(),
+    ))
+}
+
 /// Default implementation of secure enclave client using SecureChannel.
 ///
 /// The `SecureChannel` handles all encryption/decryption and handshake.
@@ -219,6 +232,80 @@ impl SecureEnclaveClient {
     /// Returns the worker model hash bound into attestation user_data, if present.
     pub fn server_worker_model_hash(&self) -> Option<[u8; 32]> {
         self.server_worker_model_hash
+    }
+
+    /// Whether there is a connection that can take the next request.
+    ///
+    /// `false` before the first `establish_channel`, and after an exchange that
+    /// did not end with an answer: it closes the connection. Call
+    /// `establish_channel` again in both cases.
+    pub fn has_channel(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// Close the connection and forget what was learned from its handshake.
+    ///
+    /// The receipt counter belongs to the session as well: the server numbers
+    /// its receipts from zero in every session.
+    fn end_session(&mut self) {
+        self.channel = None;
+        self.server_attestation_hash = None;
+        self.server_receipt_signing_key = None;
+        self.server_platform_evidence_hash = None;
+        self.server_worker_model_id = None;
+        self.server_worker_model_hash = None;
+        self.last_sequence_number = u64::MAX;
+    }
+
+    /// Send one request and wait for its answer.
+    ///
+    /// Answers carry no request number: the answer to a request is the next
+    /// message on the connection. That holds only while every request that was
+    /// sent is also answered and the answer read. So the connection is taken
+    /// out for the exchange and put back when the answer is in. An error, an
+    /// unexpected message, or this future being dropped part-way closes it.
+    async fn exchange(&mut self, request: bytes::Bytes) -> Result<Exchange> {
+        let mut channel = self.channel.take().ok_or_else(channel_not_established)?;
+
+        channel.send(request).await.map_err(|e| {
+            ClientError::Client(EphemeralError::TransportError(format!(
+                "Send failed: {}",
+                e
+            )))
+        })?;
+        let request_timing = channel.take_last_timing();
+
+        let response = loop {
+            let msg = channel.recv().await.map_err(|e| {
+                ClientError::Client(EphemeralError::TransportError(format!(
+                    "Recv failed: {}",
+                    e
+                )))
+            })?;
+            match msg {
+                Message::Heartbeat => continue,
+                Message::Data(data) => break data,
+                Message::Error(err) => {
+                    return Err(ClientError::Client(EphemeralError::InferenceError(
+                        format!("Server error: {}", err),
+                    )));
+                }
+                other => {
+                    return Err(ClientError::Client(EphemeralError::ProtocolError(format!(
+                        "Expected Data response, got {:?}",
+                        other
+                    ))));
+                }
+            }
+        };
+        let response_timing = channel.take_last_timing();
+
+        self.channel = Some(channel);
+        Ok(Exchange {
+            response,
+            request_timing,
+            response_timing,
+        })
     }
 
     fn capture_server_user_data(&mut self, user_data_bytes: &[u8]) {
@@ -376,14 +463,11 @@ impl SecureEnclaveClient {
     pub async fn fetch_and_verify_platform_evidence(
         &mut self,
     ) -> Result<ephemeral_ml_common::PlatformEvidenceBundle> {
-        use bytes::Bytes;
-        use confidential_ml_transport::session::channel::Message;
-
-        let channel = self.channel.as_mut().ok_or_else(|| {
-            ClientError::Client(EphemeralError::AttestationError(
+        if !self.has_channel() {
+            return Err(ClientError::Client(EphemeralError::AttestationError(
                 "No SecureChannel established — call establish_channel first".to_string(),
-            ))
-        })?;
+            )));
+        }
 
         let req = serde_json::to_vec(&serde_json::json!({
             "op": "get_platform_evidence",
@@ -394,30 +478,16 @@ impl SecureEnclaveClient {
                 e
             )))
         })?;
-        channel.send(Bytes::from(req)).await.map_err(|e| {
-            ClientError::Client(EphemeralError::TransportError(format!(
-                "Failed to send platform-evidence request: {}",
-                e
-            )))
-        })?;
-
-        let msg = channel.recv().await.map_err(|e| {
-            ClientError::Client(EphemeralError::TransportError(format!(
-                "Failed to receive platform-evidence response: {}",
-                e
-            )))
-        })?;
-        let data = match msg {
-            Message::Data(bytes) => bytes,
-            other => {
-                return Err(ClientError::Client(EphemeralError::TransportError(
-                    format!(
-                        "Unexpected message kind for platform-evidence response: {:?}",
-                        other
-                    ),
-                )));
-            }
-        };
+        let data = self
+            .exchange(bytes::Bytes::from(req))
+            .await
+            .map_err(|e| {
+                ClientError::Client(EphemeralError::TransportError(format!(
+                    "Platform-evidence request failed: {}",
+                    e
+                )))
+            })?
+            .response;
 
         // Server may return either the success envelope or a
         // `{"error":"..."}` response. Check for error first.
@@ -481,7 +551,11 @@ impl SecureClient for SecureEnclaveClient {
             )));
         }
 
-        let stream = TcpStream::connect(addr)
+        // The old connection goes first. A server that talks to one client at a
+        // time does not answer the new connection while the old one is open.
+        self.end_session();
+
+        let stream = crate::connection::connect(addr)
             .await
             .map_err(|e| ClientError::Client(EphemeralError::NetworkError(e.to_string())))?;
 
@@ -521,12 +595,6 @@ impl SecureClient for SecureEnclaveClient {
                 )))
             })?;
 
-        self.server_attestation_hash = None;
-        self.server_receipt_signing_key = None;
-        self.server_platform_evidence_hash = None;
-        self.server_worker_model_id = None;
-        self.server_worker_model_hash = None;
-
         // Extract server's receipt signing key and attestation hash from peer attestation
         if let Some(attestation) = channel.peer_attestation() {
             self.server_attestation_hash = Some(attestation.document_hash);
@@ -548,11 +616,9 @@ impl SecureClient for SecureEnclaveClient {
         // Install a drop backstop before any fallible operation so the caller's
         // owned tensor is wiped even when no channel has been established.
         let mut input_tensor = Zeroizing::new(input_tensor);
-        let channel = self.channel.as_mut().ok_or_else(|| {
-            ClientError::Client(EphemeralError::InvalidInput(
-                "Channel not established".to_string(),
-            ))
-        })?;
+        if !self.has_channel() {
+            return Err(channel_not_established());
+        }
 
         // 1. Build plaintext request
         let input_data: Vec<u8> = input_tensor.iter().map(|&x| (x * 255.0) as u8).collect();
@@ -580,43 +646,11 @@ impl SecureClient for SecureEnclaveClient {
         };
 
         // 2. Send over SecureChannel (encryption handled by channel)
-        channel
-            .send(bytes::Bytes::from(plaintext))
-            .await
-            .map_err(|e| {
-                ClientError::Client(EphemeralError::TransportError(format!(
-                    "Send failed: {}",
-                    e
-                )))
-            })?;
-        let request_timing = channel.take_last_timing();
-
         // 3. Receive response
-        let msg = channel.recv().await.map_err(|e| {
-            ClientError::Client(EphemeralError::TransportError(format!(
-                "Recv failed: {}",
-                e
-            )))
-        })?;
-        let response_timing = channel.take_last_timing();
-
-        let response_bytes = match msg {
-            Message::Data(data) => data,
-            Message::Error(err) => {
-                return Err(ClientError::Client(EphemeralError::InferenceError(
-                    format!("Server error: {}", err),
-                )));
-            }
-            other => {
-                return Err(ClientError::Client(EphemeralError::ProtocolError(format!(
-                    "Expected Data response, got {:?}",
-                    other
-                ))));
-            }
-        };
+        let exchange = self.exchange(bytes::Bytes::from(plaintext)).await?;
 
         // 4. Parse response
-        let output = parse_inference_handler_output(&response_bytes)?;
+        let output = parse_inference_handler_output(&exchange.response)?;
 
         // 5. Verify receipt signature
         let signing_pk = self.server_receipt_signing_key.ok_or_else(|| {
@@ -761,8 +795,8 @@ impl SecureClient for SecureEnclaveClient {
             benchmark: output.benchmark,
             transport_timings: client_transport_timings(
                 benchmark_mode.is_some(),
-                request_timing,
-                response_timing,
+                exchange.request_timing,
+                exchange.response_timing,
             ),
         })
     }
@@ -772,11 +806,9 @@ impl SecureClient for SecureEnclaveClient {
         model_id: &str,
         text: &str,
     ) -> Result<InferenceResult> {
-        let channel = self.channel.as_mut().ok_or_else(|| {
-            ClientError::Client(EphemeralError::InvalidInput(
-                "Channel not established".to_string(),
-            ))
-        })?;
+        if !self.has_channel() {
+            return Err(channel_not_established());
+        }
 
         let benchmark_mode = benchmark_request_mode();
 
@@ -801,41 +833,9 @@ impl SecureClient for SecureEnclaveClient {
             Sha256::digest(&plaintext).into()
         };
 
-        channel
-            .send(bytes::Bytes::from(plaintext))
-            .await
-            .map_err(|e| {
-                ClientError::Client(EphemeralError::TransportError(format!(
-                    "Send failed: {}",
-                    e
-                )))
-            })?;
-        let request_timing = channel.take_last_timing();
+        let exchange = self.exchange(bytes::Bytes::from(plaintext)).await?;
 
-        let msg = channel.recv().await.map_err(|e| {
-            ClientError::Client(EphemeralError::TransportError(format!(
-                "Recv failed: {}",
-                e
-            )))
-        })?;
-        let response_timing = channel.take_last_timing();
-
-        let response_bytes = match msg {
-            Message::Data(data) => data,
-            Message::Error(err) => {
-                return Err(ClientError::Client(EphemeralError::InferenceError(
-                    format!("Server error: {}", err),
-                )));
-            }
-            other => {
-                return Err(ClientError::Client(EphemeralError::ProtocolError(format!(
-                    "Expected Data response, got {:?}",
-                    other
-                ))));
-            }
-        };
-
-        let output = parse_inference_handler_output(&response_bytes)?;
+        let output = parse_inference_handler_output(&exchange.response)?;
 
         // Verify receipt (same checks as execute_inference)
         let signing_pk = self.server_receipt_signing_key.ok_or_else(|| {
@@ -969,8 +969,8 @@ impl SecureClient for SecureEnclaveClient {
             benchmark: output.benchmark,
             transport_timings: client_transport_timings(
                 benchmark_mode.is_some(),
-                request_timing,
-                response_timing,
+                exchange.request_timing,
+                exchange.response_timing,
             ),
         })
     }
@@ -981,11 +981,9 @@ impl SecureClient for SecureEnclaveClient {
         text: &str,
         max_tokens: usize,
     ) -> Result<InferenceResult> {
-        let channel = self.channel.as_mut().ok_or_else(|| {
-            ClientError::Client(EphemeralError::InvalidInput(
-                "Channel not established".to_string(),
-            ))
-        })?;
+        if !self.has_channel() {
+            return Err(channel_not_established());
+        }
 
         let benchmark_mode = benchmark_request_mode();
 
@@ -1009,41 +1007,9 @@ impl SecureClient for SecureEnclaveClient {
             Sha256::digest(&plaintext).into()
         };
 
-        channel
-            .send(bytes::Bytes::from(plaintext))
-            .await
-            .map_err(|e| {
-                ClientError::Client(EphemeralError::TransportError(format!(
-                    "Send failed: {}",
-                    e
-                )))
-            })?;
-        let request_timing = channel.take_last_timing();
+        let exchange = self.exchange(bytes::Bytes::from(plaintext)).await?;
 
-        let msg = channel.recv().await.map_err(|e| {
-            ClientError::Client(EphemeralError::TransportError(format!(
-                "Recv failed: {}",
-                e
-            )))
-        })?;
-        let response_timing = channel.take_last_timing();
-
-        let response_bytes = match msg {
-            Message::Data(data) => data,
-            Message::Error(err) => {
-                return Err(ClientError::Client(EphemeralError::InferenceError(
-                    format!("Server error: {}", err),
-                )));
-            }
-            other => {
-                return Err(ClientError::Client(EphemeralError::ProtocolError(format!(
-                    "Expected Data response, got {:?}",
-                    other
-                ))));
-            }
-        };
-
-        let output = parse_inference_handler_output(&response_bytes)?;
+        let output = parse_inference_handler_output(&exchange.response)?;
 
         // Verify receipt (same checks as other methods)
         let signing_pk = self.server_receipt_signing_key.ok_or_else(|| {
@@ -1174,8 +1140,8 @@ impl SecureClient for SecureEnclaveClient {
             benchmark: output.benchmark,
             transport_timings: client_transport_timings(
                 benchmark_mode.is_some(),
-                request_timing,
-                response_timing,
+                exchange.request_timing,
+                exchange.response_timing,
             ),
         })
     }
@@ -1532,6 +1498,82 @@ mod tests {
             4,
             "client response open",
         );
+    }
+
+    /// A client that is connected to a mock server which runs `serve`.
+    async fn client_of<F, Serving>(serve: F) -> SecureEnclaveClient
+    where
+        F: FnOnce(SecureChannel<TcpStream>) -> Serving + Send + 'static,
+        Serving: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let channel = SecureChannel::accept_with_attestation(
+                stream,
+                &confidential_ml_transport::MockProvider,
+                &confidential_ml_transport::MockVerifier,
+                SessionConfig::development(),
+            )
+            .await
+            .unwrap();
+            serve(channel).await;
+        });
+
+        let mut client = SecureEnclaveClient::new("test-client".to_string());
+        client.establish_channel(&addr).await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_is_not_taken_for_the_answer() {
+        let mut client = client_of(|mut channel| async move {
+            channel.recv().await.unwrap();
+            channel.heartbeat().await.unwrap();
+            channel.send(Bytes::from_static(b"answer")).await.unwrap();
+        })
+        .await;
+
+        let exchange = client.exchange(Bytes::from_static(b"request")).await;
+        assert_eq!(&exchange.unwrap().response[..], b"answer");
+        assert!(client.has_channel());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_given_up_closes_the_connection() {
+        let mut client = client_of(|mut channel| async move {
+            channel.recv().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = channel.send(Bytes::from_static(b"answer to first")).await;
+            let _ = channel.recv().await;
+        })
+        .await;
+
+        let first = client.exchange(Bytes::from_static(b"first"));
+        let patience = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(patience, first).await.is_err());
+        assert!(!client.has_channel());
+
+        // The late answer to the first request must not reach the second one.
+        let second = client.exchange(Bytes::from_static(b"second")).await;
+        let err = second.err().expect("no connection to send it on");
+        assert!(err.to_string().contains("Channel not established"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn anything_else_than_an_answer_closes_the_connection() {
+        let mut client = client_of(|mut channel| async move {
+            channel.recv().await.unwrap();
+            channel.shutdown().await.unwrap();
+            let _ = channel.recv().await;
+        })
+        .await;
+
+        let exchange = client.exchange(Bytes::from_static(b"request")).await;
+        let err = exchange.err().expect("a shutdown is no answer");
+        assert!(err.to_string().contains("Expected Data response"), "{err}");
+        assert!(!client.has_channel());
     }
 
     fn assert_data_timing(

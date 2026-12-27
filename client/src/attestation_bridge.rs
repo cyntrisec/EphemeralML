@@ -20,7 +20,10 @@ use ephemeral_ml_common::transport_types::EphemeralUserData;
 use ephemeral_ml_common::EphemeralError;
 use ephemeral_ml_common::PcrMeasurements;
 #[cfg(feature = "gcp")]
-use ephemeral_ml_common::{cs_attestation_challenge, tdx_reportdata_binding, CS_TDX_PLATFORM};
+use ephemeral_ml_common::{
+    cs_attestation_challenge, cs_transport_audience, is_cs_transport_audience,
+    tdx_reportdata_binding, CS_TDX_PLATFORM, CS_TRANSPORT_AUDIENCE_PREFIX,
+};
 use std::collections::BTreeMap;
 #[cfg(feature = "gcp")]
 use std::collections::HashMap;
@@ -123,6 +126,14 @@ fn verify_attestation_for_bridge(
 ///
 /// When set, each field is validated against the corresponding JWT claim.
 /// Fail-closed: any mismatch causes verification to fail.
+///
+/// Independent of the pins, a token is accepted only from the production
+/// Confidential Space image on an Intel TDX machine: `hwmodel` must be
+/// `GCP_INTEL_TDX`, `dbgstat` must be `disabled-since-boot`, and
+/// `submods.confidential_space.support_attributes` must contain `STABLE`.
+/// Its audience must be a transport audience: a token that the workload asked
+/// for in order to show it to another party, such as the one it exchanges for
+/// access to the model key, is not accepted as handshake evidence.
 #[cfg(feature = "gcp")]
 #[derive(Clone, Debug, Default)]
 pub struct CsPolicy {
@@ -135,10 +146,19 @@ pub struct CsPolicy {
     /// Expected GCE zone (e.g., "us-central1-a").
     /// Validated against JWT claim `submods.gce.zone`.
     pub expected_zone: Option<String>,
-    /// Expected JWT audience (e.g., the WIP audience URI).
-    /// Validated against JWT claim `aud`. When set, tokens with a
-    /// different audience are rejected (fail-closed).
+    /// Workload identity pool audience of the deployment (the WIP audience URI).
+    /// The token shown in the handshake does not carry this value itself but
+    /// the transport audience derived from it
+    /// (`ephemeral_ml_common::cs_transport_audience`). When set, the JWT claim
+    /// `aud` must be exactly that derived audience (fail-closed).
     pub expected_audience: Option<String>,
+    /// Development only: also accept the Confidential Space debug image.
+    ///
+    /// On the debug image the operator can log in to the machine that runs the
+    /// workload, so a client that accepts it has no protection from the
+    /// operator. When set, `dbgstat` and the support attributes are not
+    /// checked; the hardware model still is.
+    pub allow_debug_image: bool,
 }
 
 #[cfg(feature = "gcp")]
@@ -148,13 +168,19 @@ impl CsPolicy {
     /// - `EPHEMERALML_EXPECTED_IMAGE_DIGEST` — container image digest
     /// - `EPHEMERALML_EXPECTED_PROJECT` — GCE project ID
     /// - `EPHEMERALML_EXPECTED_ZONE` — GCE zone
-    /// - `EPHEMERALML_EXPECTED_AUDIENCE` — JWT audience (WIP audience URI)
+    /// - `EPHEMERALML_EXPECTED_AUDIENCE` — the WIP audience URI of the
+    ///   deployment; the JWT must carry the transport audience derived from it
+    /// - `EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND` — development only:
+    ///   also accept the Confidential Space debug image
     pub fn from_env() -> Self {
         Self {
             expected_image_digest: std::env::var("EPHEMERALML_EXPECTED_IMAGE_DIGEST").ok(),
             expected_project: std::env::var("EPHEMERALML_EXPECTED_PROJECT").ok(),
             expected_zone: std::env::var("EPHEMERALML_EXPECTED_ZONE").ok(),
             expected_audience: std::env::var("EPHEMERALML_EXPECTED_AUDIENCE").ok(),
+            allow_debug_image: std::env::var("EPHEMERALML_ALLOW_CS_DEBUG_IMAGE")
+                .map(|v| v == "I_UNDERSTAND")
+                .unwrap_or(false),
         }
     }
 }
@@ -213,6 +239,12 @@ pub struct TdxEnvelopeVerifierBridge {
 impl TdxEnvelopeVerifierBridge {
     /// Expected issuer for Confidential Space Launcher JWTs.
     const CS_ISSUER: &'static str = "https://confidentialcomputing.googleapis.com";
+    /// `hwmodel` of an Intel TDX machine on Google Cloud.
+    const CS_HWMODEL_TDX: &'static str = "GCP_INTEL_TDX";
+    /// `dbgstat` of the production Confidential Space image.
+    const CS_DBGSTAT_PRODUCTION: &'static str = "disabled-since-boot";
+    /// Support attribute of an image that Google supports for production.
+    const CS_SUPPORT_STABLE: &'static str = "STABLE";
 
     /// Create a new TDX/CS envelope verifier bridge.
     ///
@@ -252,6 +284,14 @@ impl TdxEnvelopeVerifierBridge {
         }
 
         let cs_policy = CsPolicy::from_env();
+        if cs_policy.allow_debug_image {
+            eprintln!(
+                "[client] WARNING: Confidential Space debug images are accepted \
+                 (EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND). The operator of a \
+                 debug image can log in to the machine that runs the workload. \
+                 Do NOT use in production."
+            );
+        }
         let allow_raw_tdx_without_collateral =
             std::env::var("EPHEMERALML_ALLOW_RAW_TDX_NO_COLLATERAL")
                 .map(|v| v == "I_UNDERSTAND")
@@ -274,7 +314,8 @@ impl TdxEnvelopeVerifierBridge {
             eprintln!(
                 "[client] WARNING: No expected audience configured \
                  (EPHEMERALML_ALLOW_UNPINNED_AUDIENCE=true). \
-                 JWT audience is NOT validated. This is unsafe for production."
+                 The JWT audience is NOT matched against a deployment. \
+                 This is unsafe for production."
             );
         }
 
@@ -414,9 +455,12 @@ impl TdxEnvelopeVerifierBridge {
         let mut v = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
         v.set_issuer(&[&self.cs_expected_issuer]);
         v.validate_exp = true;
-        // Audience: validate when policy specifies one, skip otherwise.
-        if let Some(ref aud) = self.cs_policy.expected_audience {
-            v.set_audience(&[aud]);
+        // Audience: the token shown in the handshake carries the transport
+        // audience derived from the pinned workload identity pool audience,
+        // never the pool audience itself. Without a pin the exact value is not
+        // matched here; `verify_cs_envelope` still requires a transport audience.
+        if let Some(ref wip_audience) = self.cs_policy.expected_audience {
+            v.set_audience(&[cs_transport_audience(wip_audience)]);
         } else {
             v.validate_aud = false;
         }
@@ -454,12 +498,7 @@ impl TdxEnvelopeVerifierBridge {
             if !cache.is_stale() {
                 if let Some(key) = cache.keys.get(&kid) {
                     let token_data = jsonwebtoken::decode::<CsJwtClaims>(jwt, key, &validation)
-                        .map_err(|e| {
-                            AttestError::VerificationFailed(format!(
-                                "JWT signature verification failed: {}",
-                                e
-                            ))
-                        })?;
+                        .map_err(cs_jwt_decode_error)?;
                     return Ok(token_data.claims);
                 }
             }
@@ -476,12 +515,7 @@ impl TdxEnvelopeVerifierBridge {
                 })?;
 
                 let token_data = jsonwebtoken::decode::<CsJwtClaims>(jwt, key, &validation)
-                    .map_err(|e| {
-                        AttestError::VerificationFailed(format!(
-                            "JWT signature verification failed: {}",
-                            e
-                        ))
-                    })?;
+                    .map_err(cs_jwt_decode_error)?;
 
                 // Update cache on successful fetch
                 if let Ok(mut cache) = self.jwks_cache.write() {
@@ -499,12 +533,7 @@ impl TdxEnvelopeVerifierBridge {
                 })?;
                 if let Some(key) = cache.keys.get(&kid) {
                     let token_data = jsonwebtoken::decode::<CsJwtClaims>(jwt, key, &validation)
-                        .map_err(|e| {
-                            AttestError::VerificationFailed(format!(
-                                "JWT signature verification failed: {}",
-                                e
-                            ))
-                        })?;
+                        .map_err(cs_jwt_decode_error)?;
                     return Ok(token_data.claims);
                 }
                 // No stale key either — propagate the original fetch error
@@ -518,8 +547,12 @@ impl TdxEnvelopeVerifierBridge {
     /// Validates:
     /// 1. Envelope structure (platform, key sizes, nonce non-empty)
     /// 2. JWT RS256 signature via JWKS
-    /// 3. JWT claims: issuer, expiry
+    /// 3. JWT claims: issuer, expiry, and that the audience is a transport
+    ///    audience (the one of the pinned deployment, where pinned)
     /// 4. Challenge binding (`eat_nonce` matches the transport binding challenge)
+    /// 5. Software name, age, hardware model, and that the image is the
+    ///    production Confidential Space image (not the debug image)
+    /// 6. Policy pins, where set
     async fn verify_cs_envelope(
         &self,
         envelope: &ephemeral_ml_common::CsTransportAttestation,
@@ -533,6 +566,22 @@ impl TdxEnvelopeVerifierBridge {
         // 2. Verify JWT RS256 signature via JWKS and extract verified claims.
         // jsonwebtoken validates issuer and expiry during decode.
         let claims = self.verify_jwt_signature(&envelope.launcher_jwt).await?;
+
+        // 2b. Audience class. A workload asks the Launcher for tokens for
+        // different readers, and only the one it asked for in order to show it
+        // to clients is handshake evidence. A server that shows any other token
+        // is handing out a credential: before 0.3.0 it showed a token with the
+        // workload identity pool audience, the one that Google's token service
+        // exchanges for access to the model key. With a pinned audience the
+        // exact value has been matched above; this also holds without a pin.
+        if claims.aud.is_empty() || !claims.aud.iter().all(|a| is_cs_transport_audience(a)) {
+            return Err(AttestError::VerificationFailed(format!(
+                "CS JWT audience is not a transport audience: got {:?}, expected one that \
+                 starts with '{}'. A server older than 0.3.0 shows clients a token with the \
+                 workload identity pool audience; upgrade the server.",
+                claims.aud, CS_TRANSPORT_AUDIENCE_PREFIX
+            )));
+        }
 
         // 3. Validate challenge binding. The Launcher JWT must carry the same
         // domain-separated challenge that the enclave requested: this binds the
@@ -590,7 +639,49 @@ impl TdxEnvelopeVerifierBridge {
             }
         }
 
-        // 4c. Validate policy pins (fail-closed on mismatch)
+        // 4c. Hardware. This envelope is the "cs-tdx" platform. Google's token
+        // reference lists further hardware models for this issuer, among them
+        // GCP_SHIELDED_VM, a machine type without memory encryption.
+        if claims.hwmodel != Self::CS_HWMODEL_TDX {
+            return Err(AttestError::VerificationFailed(format!(
+                "CS JWT hwmodel mismatch: expected '{}', got '{}'",
+                Self::CS_HWMODEL_TDX,
+                claims.hwmodel
+            )));
+        }
+
+        // 4d. Image. The debug image has the same software name as the
+        // production image, and the same container can run on it; its operator
+        // can log in to the machine. A production image says that debugging has
+        // been disabled since boot and carries the STABLE support attribute
+        // while Google supports it.
+        if !self.cs_policy.allow_debug_image {
+            if claims.dbgstat != Self::CS_DBGSTAT_PRODUCTION {
+                return Err(AttestError::VerificationFailed(format!(
+                    "CS JWT dbgstat mismatch: expected '{}', got '{}'. A Confidential Space \
+                     debug image is refused; for development only, set \
+                     EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND.",
+                    Self::CS_DBGSTAT_PRODUCTION,
+                    claims.dbgstat
+                )));
+            }
+            let support = claims
+                .submods
+                .confidential_space
+                .support_attributes
+                .as_deref()
+                .unwrap_or_default();
+            if !support.iter().any(|a| a == Self::CS_SUPPORT_STABLE) {
+                return Err(AttestError::VerificationFailed(format!(
+                    "CS JWT support attributes do not contain '{}': got {:?}. The \
+                     Confidential Space image is not one that Google supports for production.",
+                    Self::CS_SUPPORT_STABLE,
+                    support
+                )));
+            }
+        }
+
+        // 4e. Validate policy pins (fail-closed on mismatch)
         if let Some(ref expected) = self.cs_policy.expected_image_digest {
             if claims.submods.container.image_digest != *expected {
                 return Err(AttestError::VerificationFailed(format!(
@@ -855,6 +946,10 @@ impl TdxEnvelopeVerifierBridge {
 struct CsJwtClaims {
     #[serde(default)]
     iss: String,
+    /// Audience the workload asked the Launcher for: one string in a Launcher
+    /// token; the JWT format also allows a list.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    aud: Vec<String>,
     #[serde(default)]
     exp: u64,
     #[serde(default)]
@@ -864,6 +959,13 @@ struct CsJwtClaims {
     /// Software name — should be "CONFIDENTIAL_SPACE" for legitimate CS tokens.
     #[serde(default)]
     swname: String,
+    /// Hardware model, for example "GCP_INTEL_TDX".
+    #[serde(default)]
+    hwmodel: String,
+    /// Debug status of the image: "disabled-since-boot" on the production
+    /// image, "enabled" on the debug image.
+    #[serde(default)]
+    dbgstat: String,
     /// Software version of the Confidential Space image.
     ///
     /// Real Launcher tokens currently emit this as an array (for example
@@ -880,9 +982,21 @@ struct CsJwtClaims {
 #[derive(serde::Deserialize, Debug, Default)]
 struct CsJwtSubmods {
     #[serde(default)]
+    confidential_space: CsImageClaims,
+    #[serde(default)]
     container: CsContainerClaims,
     #[serde(default)]
     gce: CsGceClaims,
+}
+
+/// Claims about the Confidential Space image itself.
+#[cfg(feature = "gcp")]
+#[derive(serde::Deserialize, Debug, Default)]
+struct CsImageClaims {
+    /// For example `["LATEST", "STABLE", "USABLE"]`. The debug image has none;
+    /// the claim may then be absent or null.
+    #[serde(default)]
+    support_attributes: Option<Vec<String>>,
 }
 
 /// Container-level JWT claims.
@@ -901,6 +1015,21 @@ struct CsGceClaims {
     project_id: String,
     #[serde(default)]
     zone: String,
+}
+
+/// Error for a Launcher JWT that did not pass the signature and claim checks
+/// of `jsonwebtoken`.
+#[cfg(feature = "gcp")]
+fn cs_jwt_decode_error(e: jsonwebtoken::errors::Error) -> AttestError {
+    let hint = match e.kind() {
+        jsonwebtoken::errors::ErrorKind::InvalidAudience => {
+            " (the token does not carry the transport audience of the pinned workload \
+             identity pool; a server older than 0.3.0 shows clients a token with the pool \
+             audience itself and has to be upgraded)"
+        }
+        _ => "",
+    };
+    AttestError::VerificationFailed(format!("JWT signature verification failed: {}{}", e, hint))
 }
 
 /// Deserialize a JSON value that may be a single string or an array of strings.
@@ -1004,7 +1133,10 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
 
     const TEST_KID: &str = "test-key-1";
-    const STRICT_ENV_VARS: [&str; 6] = [
+    /// A workload identity pool audience, as an operator pins it.
+    const TEST_POOL_AUDIENCE: &str = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-pool/providers/example-provider";
+    const STRICT_ENV_VARS: [&str; 7] = [
+        "EPHEMERALML_ALLOW_CS_DEBUG_IMAGE",
         "EPHEMERALML_ALLOW_UNPINNED_AUDIENCE",
         "EPHEMERALML_REQUIRE_MRTD",
         "EPHEMERALML_EXPECTED_AUDIENCE",
@@ -1108,15 +1240,90 @@ mod tests {
             "iss": issuer,
             "exp": exp,
             "eat_nonce": nonce_value,
-            "aud": "test",
+            "aud": cs_transport_audience("test"),
             "swname": "CONFIDENTIAL_SPACE",
+            "dbgstat": "disabled-since-boot",
+            "hwmodel": "GCP_INTEL_TDX",
             "submods": {
+                "confidential_space": { "support_attributes": ["LATEST", "STABLE", "USABLE"] },
                 "container": { "image_digest": image_digest },
                 "gce": { "project_id": project_id, "zone": zone }
             }
         });
 
         jsonwebtoken::encode(&header, &claims, encoding_key).unwrap()
+    }
+
+    /// The claims of a token from the production Confidential Space image on an
+    /// Intel TDX machine. Names, shapes and values are those of the tokens that
+    /// our own CPU and GPU deployments got in December 2026; the identifiers
+    /// are made up.
+    fn production_claims(nonce: &str) -> serde_json::Value {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        serde_json::json!({
+            "attester_tcb": ["INTEL"],
+            "aud": cs_transport_audience(TEST_POOL_AUDIENCE),
+            "dbgstat": "disabled-since-boot",
+            "eat_nonce": nonce,
+            "eat_profile": "https://cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims",
+            "exp": now + 3600,
+            "google_service_accounts": ["workload@example-project.iam.gserviceaccount.com"],
+            "hwmodel": "GCP_INTEL_TDX",
+            "iat": now,
+            "iss": "https://confidentialcomputing.googleapis.com",
+            "nbf": now,
+            "oemid": 11129,
+            "secboot": true,
+            "sub": "https://www.googleapis.com/compute/v1/projects/example-project/zones/us-central1-a/instances/example-instance",
+            "submods": {
+                "confidential_space": {
+                    "monitoring_enabled": { "memory": false },
+                    "support_attributes": ["LATEST", "STABLE", "USABLE"]
+                },
+                "container": {
+                    "args": ["/app/ephemeral-ml-enclave", "--gcp"],
+                    "image_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                    "image_reference": "us-docker.pkg.dev/example-project/ephemeralml/enclave:latest",
+                    "restart_policy": "Never"
+                },
+                "gce": {
+                    "instance_id": "1234567890123456789",
+                    "instance_name": "example-instance",
+                    "project_id": "example-project",
+                    "project_number": "123456789012",
+                    "zone": "us-central1-a"
+                }
+            },
+            "swname": "CONFIDENTIAL_SPACE",
+            "swversion": ["261200"],
+            "tdx": {
+                "gcp_attester_tcb_date": "2025-05-14T00:00:00Z",
+                "gcp_attester_tcb_status": "UpToDate",
+                "tcb_evaluation_data_number": 19
+            }
+        })
+    }
+
+    /// Verify a token with the given claims under the given policy.
+    async fn verify_claims(
+        claims: &serde_json::Value,
+        nonce: &[u8; 32],
+        policy: CsPolicy,
+    ) -> std::result::Result<VerifiedAttestation, String> {
+        let (enc_key, dec_key) = test_rsa_keys();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(TEST_KID.to_string());
+        let jwt = jsonwebtoken::encode(&header, claims, &enc_key).unwrap();
+        let envelope = make_cs_envelope(&jwt, nonce);
+        let cbor = envelope.to_cbor_deterministic().unwrap();
+        let verifier = make_verifier(dec_key).with_cs_policy(policy);
+        verifier
+            .verify(&CmlAttestationDocument::new(cbor))
+            .await
+            .map_err(|e| format!("{:?}", e))
     }
 
     fn make_cs_envelope(jwt: &str, nonce: &[u8]) -> CsTransportAttestation {
@@ -1590,6 +1797,7 @@ mod tests {
         header.kid = Some(TEST_KID.to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "swname": "CONFIDENTIAL_SPACE",
         });
@@ -1620,6 +1828,7 @@ mod tests {
         header.kid = Some(TEST_KID.to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "swname": "CONFIDENTIAL_SPACE",
             "eat_nonce": [],
@@ -1787,6 +1996,7 @@ mod tests {
         header.kid = None; // No kid
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "swname": "CONFIDENTIAL_SPACE",
             "eat_nonce": nonce_hex,
@@ -1820,6 +2030,7 @@ mod tests {
         header.kid = Some("unknown-key-id".to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "swname": "CONFIDENTIAL_SPACE",
             "eat_nonce": nonce_hex,
@@ -1877,7 +2088,7 @@ mod tests {
         let (enc_key, dec_key) = test_rsa_keys();
         let nonce = nonce32(0x24);
         let nonce_hex = challenge_for(&nonce, None);
-        // JWT audience is "test" (set by make_test_jwt)
+        // JWT audience is the transport audience of "test" (set by make_test_jwt)
         let jwt = make_test_jwt(
             &enc_key,
             "https://confidentialcomputing.googleapis.com",
@@ -1902,6 +2113,131 @@ mod tests {
             "Expected audience error, got: {}",
             err
         );
+    }
+
+    // --- The handshake token is not the key-release token ---
+    //
+    // A server shows every client a Launcher token. Before 0.3.0 that token
+    // carried the workload identity pool audience, which Google's token service
+    // exchanges for access to the model key. A client now accepts only a token
+    // with a transport audience.
+
+    fn pinned_to_test_pool() -> CsPolicy {
+        CsPolicy {
+            expected_audience: Some(TEST_POOL_AUDIENCE.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// The token of the pinned deployment, as a server shows it now.
+    #[tokio::test]
+    async fn test_cs_transport_audience_of_the_pinned_pool_is_accepted() {
+        let nonce = nonce32(0x60);
+        let claims = production_claims(&challenge_for(&nonce, None));
+        assert_eq!(
+            claims["aud"],
+            format!("ephemeralml-transport:{TEST_POOL_AUDIENCE}")
+        );
+        let result = verify_claims(&claims, &nonce, pinned_to_test_pool()).await;
+        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
+    }
+
+    /// What a server before 0.3.0 showed: a token with the pool audience itself.
+    #[tokio::test]
+    async fn test_cs_key_release_audience_is_refused_when_pinned() {
+        let nonce = nonce32(0x61);
+        let mut claims = production_claims(&challenge_for(&nonce, None));
+        claims["aud"] = serde_json::json!(TEST_POOL_AUDIENCE);
+        let err = verify_claims(&claims, &nonce, pinned_to_test_pool())
+            .await
+            .unwrap_err();
+        assert!(err.contains("InvalidAudience"), "Error: {}", err);
+        assert!(err.contains("has to be upgraded"), "Error: {}", err);
+    }
+
+    /// The same token is refused by a client that pins no audience.
+    #[tokio::test]
+    async fn test_cs_key_release_audience_is_refused_when_unpinned() {
+        let nonce = nonce32(0x62);
+        let mut claims = production_claims(&challenge_for(&nonce, None));
+        claims["aud"] = serde_json::json!(TEST_POOL_AUDIENCE);
+        let err = verify_claims(&claims, &nonce, CsPolicy::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not a transport audience"), "Error: {}", err);
+    }
+
+    /// Other tokens that a workload can get from the Launcher: the default one
+    /// for workload identity federation, the pool audience in its other
+    /// accepted spelling, and the one our server logs at start.
+    #[tokio::test]
+    async fn test_cs_tokens_for_other_readers_are_refused() {
+        let https_pool = format!("https:{TEST_POOL_AUDIENCE}");
+        for audience in [
+            "https://sts.googleapis.com",
+            https_pool.as_str(),
+            "ephemeralml-boot",
+            "",
+        ] {
+            for policy in [CsPolicy::default(), pinned_to_test_pool()] {
+                let nonce = nonce32(0x63);
+                let mut claims = production_claims(&challenge_for(&nonce, None));
+                claims["aud"] = serde_json::json!(audience);
+                let result = verify_claims(&claims, &nonce, policy).await;
+                let err = result.expect_err(audience);
+                assert!(err.contains("udience"), "{}: {}", audience, err);
+            }
+        }
+    }
+
+    /// A token without any audience is not handshake evidence.
+    #[tokio::test]
+    async fn test_cs_token_without_audience_is_refused() {
+        for policy in [CsPolicy::default(), pinned_to_test_pool()] {
+            let nonce = nonce32(0x64);
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            claims.as_object_mut().unwrap().remove("aud");
+            let err = verify_claims(&claims, &nonce, policy).await.unwrap_err();
+            assert!(
+                err.contains("udience") || err.contains("aud"),
+                "Error: {}",
+                err
+            );
+        }
+    }
+
+    /// A token for several readers at once is not a transport token, also when
+    /// one of them is the pinned transport audience.
+    #[tokio::test]
+    async fn test_cs_token_with_a_second_audience_is_refused() {
+        for policy in [CsPolicy::default(), pinned_to_test_pool()] {
+            let nonce = nonce32(0x65);
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            claims["aud"] = serde_json::json!([
+                cs_transport_audience(TEST_POOL_AUDIENCE),
+                TEST_POOL_AUDIENCE
+            ]);
+            let err = verify_claims(&claims, &nonce, policy).await.unwrap_err();
+            assert!(err.contains("not a transport audience"), "Error: {}", err);
+        }
+    }
+
+    /// The transport token of another deployment is refused when pinned, and
+    /// accepted by a client that pins no audience (development only).
+    #[tokio::test]
+    async fn test_cs_transport_audience_of_another_pool() {
+        let other = cs_transport_audience(
+            "//iam.googleapis.com/projects/999/locations/global/workloadIdentityPools/other/providers/other",
+        );
+        let nonce = nonce32(0x66);
+        let mut claims = production_claims(&challenge_for(&nonce, None));
+        claims["aud"] = serde_json::json!(other);
+        let err = verify_claims(&claims, &nonce, pinned_to_test_pool())
+            .await
+            .unwrap_err();
+        assert!(err.contains("InvalidAudience"), "Error: {}", err);
+        let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
     }
 
     // --- Strict mode enforcement tests ---
@@ -2019,6 +2355,7 @@ mod tests {
         header.kid = Some(TEST_KID.to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "iat": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2055,6 +2392,7 @@ mod tests {
         header.kid = Some(TEST_KID.to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "iat": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2090,6 +2428,7 @@ mod tests {
         header.kid = Some(TEST_KID.to_string());
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "iat": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2098,7 +2437,10 @@ mod tests {
             "eat_nonce": nonce_hex,
             "swname": "CONFIDENTIAL_SPACE",
             "swversion": [260300],
+            "dbgstat": "disabled-since-boot",
+            "hwmodel": "GCP_INTEL_TDX",
             "submods": {
+                "confidential_space": { "support_attributes": ["LATEST", "STABLE", "USABLE"] },
                 "container": { "image_digest": "sha256:test-digest" },
                 "gce": { "project_id": "test-project", "zone": "us-central1-a" }
             }
@@ -2130,6 +2472,7 @@ mod tests {
             - 10800;
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "iat": stale_iat,
             "eat_nonce": nonce_hex,
@@ -2169,6 +2512,7 @@ mod tests {
             + 600;
         let claims = serde_json::json!({
             "iss": "https://confidentialcomputing.googleapis.com",
+            "aud": cs_transport_audience("test"),
             "exp": 9999999999u64,
             "iat": future_iat,
             "eat_nonce": nonce_hex,
@@ -2190,5 +2534,257 @@ mod tests {
             "Expected 'future' error, got: {}",
             err
         );
+    }
+
+    // ---- Image and hardware claims (added 2026-12-27) ----
+
+    #[tokio::test]
+    async fn test_cs_envelope_accepts_production_claims() {
+        // A CPU machine.
+        let nonce = nonce32(0x30);
+        let claims = production_claims(&challenge_for(&nonce, None));
+        let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
+
+        // A GPU machine: the token has a GPU part with a hardware model of its own.
+        let mut claims = production_claims(&challenge_for(&nonce, None));
+        claims["submods"]["nvidia_gpu"] = serde_json::json!({
+            "cc_feature": "SPT",
+            "cc_mode": "ON",
+            "gpus": [{
+                "driver_version": "595.58.03",
+                "hwmodel": "GCP_NVIDIA_H100",
+                "vbios_version": "96.00.DB.00.02"
+            }]
+        });
+        let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+        assert!(result.is_ok(), "Expected OK, got: {:?}", result.err());
+    }
+
+    /// The debug image keeps the software name CONFIDENTIAL_SPACE. It reports
+    /// `dbgstat` "enabled" and has no support attributes; its operator can log
+    /// in to the machine that runs the workload.
+    #[tokio::test]
+    async fn test_cs_envelope_reject_debug_image() {
+        let nonce = nonce32(0x31);
+        for support in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!([])),
+        ] {
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            claims["dbgstat"] = "enabled".into();
+            let cs = claims["submods"]["confidential_space"]
+                .as_object_mut()
+                .unwrap();
+            match support {
+                Some(value) => cs.insert("support_attributes".to_string(), value),
+                None => cs.remove("support_attributes"),
+            };
+
+            let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+            let err = result.expect_err("a token of the debug image must be refused");
+            assert!(
+                err.contains("dbgstat"),
+                "Expected dbgstat error, got: {}",
+                err
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cs_envelope_reject_debug_status_other_than_disabled_since_boot() {
+        let nonce = nonce32(0x32);
+        for dbgstat in [
+            Some("enabled"),
+            Some("disabled"),
+            Some("Disabled-Since-Boot"),
+            Some(""),
+            None,
+        ] {
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            match dbgstat {
+                Some(value) => claims["dbgstat"] = value.into(),
+                None => {
+                    claims.as_object_mut().unwrap().remove("dbgstat");
+                }
+            }
+
+            let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+            let err = result.expect_err("only dbgstat disabled-since-boot may pass");
+            assert!(
+                err.contains("dbgstat"),
+                "dbgstat {:?}: expected dbgstat error, got: {}",
+                dbgstat,
+                err
+            );
+        }
+    }
+
+    /// An image that Google no longer supports, or never supported for
+    /// production, has no STABLE attribute.
+    #[tokio::test]
+    async fn test_cs_envelope_reject_image_without_stable_support() {
+        let nonce = nonce32(0x33);
+        for support in [
+            Some(serde_json::json!(["USABLE"])),
+            Some(serde_json::json!(["EXPERIMENTAL"])),
+            Some(serde_json::json!(["LATEST", "USABLE"])),
+            Some(serde_json::json!(["stable"])),
+            Some(serde_json::json!([])),
+            Some(serde_json::Value::Null),
+            None,
+        ] {
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            let cs = claims["submods"]["confidential_space"]
+                .as_object_mut()
+                .unwrap();
+            match support.clone() {
+                Some(value) => cs.insert("support_attributes".to_string(), value),
+                None => cs.remove("support_attributes"),
+            };
+
+            let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+            let err = result.expect_err("an image without STABLE must be refused");
+            assert!(
+                err.contains("STABLE"),
+                "support {:?}: expected STABLE error, got: {}",
+                support,
+                err
+            );
+        }
+
+        // The whole confidential_space part is missing.
+        let mut claims = production_claims(&challenge_for(&nonce, None));
+        claims["submods"]
+            .as_object_mut()
+            .unwrap()
+            .remove("confidential_space");
+        let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+        let err = result.expect_err("an image without STABLE must be refused");
+        assert!(
+            err.contains("STABLE"),
+            "Expected STABLE error, got: {}",
+            err
+        );
+    }
+
+    /// This envelope is the "cs-tdx" platform. Google's token reference lists
+    /// further hardware models for this issuer, among them GCP_SHIELDED_VM, a
+    /// machine type without memory encryption.
+    #[tokio::test]
+    async fn test_cs_envelope_reject_hardware_other_than_tdx() {
+        let nonce = nonce32(0x34);
+        for hwmodel in [
+            Some("GCP_SHIELDED_VM"),
+            Some("GCP_AMD_SEV"),
+            Some("GCP_AMD_SEV_ES"),
+            Some("GCP_NVIDIA_H100"),
+            Some("gcp_intel_tdx"),
+            Some(""),
+            None,
+        ] {
+            let mut claims = production_claims(&challenge_for(&nonce, None));
+            match hwmodel {
+                Some(value) => claims["hwmodel"] = value.into(),
+                None => {
+                    claims.as_object_mut().unwrap().remove("hwmodel");
+                }
+            }
+
+            let result = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+            let err = result.expect_err("only an Intel TDX machine may pass");
+            assert!(
+                err.contains("hwmodel"),
+                "hwmodel {:?}: expected hwmodel error, got: {}",
+                hwmodel,
+                err
+            );
+        }
+    }
+
+    /// The debug image as Google describes it: `dbgstat` "enabled", no support
+    /// attributes.
+    fn debug_image_claims(nonce: &str) -> serde_json::Value {
+        let mut claims = production_claims(nonce);
+        claims["dbgstat"] = "enabled".into();
+        claims["submods"]["confidential_space"]
+            .as_object_mut()
+            .unwrap()
+            .remove("support_attributes");
+        claims
+    }
+
+    #[tokio::test]
+    async fn test_cs_envelope_debug_image_needs_the_explicit_allowance() {
+        let nonce = nonce32(0x35);
+        let allow = CsPolicy {
+            allow_debug_image: true,
+            ..Default::default()
+        };
+
+        let claims = debug_image_claims(&challenge_for(&nonce, None));
+        let refused = verify_claims(&claims, &nonce, CsPolicy::default()).await;
+        assert!(refused.is_err(), "refused without the allowance");
+        let accepted = verify_claims(&claims, &nonce, allow.clone()).await;
+        assert!(accepted.is_ok(), "Expected OK, got: {:?}", accepted.err());
+
+        // The allowance does not reach the other checks.
+        let mut claims = debug_image_claims(&challenge_for(&nonce, None));
+        claims["hwmodel"] = "GCP_SHIELDED_VM".into();
+        let err = verify_claims(&claims, &nonce, allow.clone())
+            .await
+            .expect_err("the hardware is checked on a debug image too");
+        assert!(
+            err.contains("hwmodel"),
+            "Expected hwmodel error, got: {}",
+            err
+        );
+
+        let mut claims = debug_image_claims(&challenge_for(&nonce, None));
+        claims["swname"] = "GCE".into();
+        let err = verify_claims(&claims, &nonce, allow.clone())
+            .await
+            .expect_err("the software name is checked on a debug image too");
+        assert!(
+            err.contains("swname"),
+            "Expected swname error, got: {}",
+            err
+        );
+
+        let claims = debug_image_claims(&challenge_for(&nonce, None));
+        let pinned = CsPolicy {
+            expected_image_digest: Some("sha256:other".to_string()),
+            ..allow
+        };
+        let err = verify_claims(&claims, &nonce, pinned)
+            .await
+            .expect_err("the pins are checked on a debug image too");
+        assert!(
+            err.contains("digest"),
+            "Expected digest error, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_cs_policy_debug_allowance_from_env_needs_the_exact_word() {
+        let _env_guard = StrictEnvGuard::acquire();
+
+        std::env::remove_var("EPHEMERALML_ALLOW_CS_DEBUG_IMAGE");
+        assert!(!CsPolicy::from_env().allow_debug_image);
+        assert!(!CsPolicy::default().allow_debug_image);
+
+        for value in ["true", "1", "yes", "i_understand", "I_UNDERSTAND ", ""] {
+            std::env::set_var("EPHEMERALML_ALLOW_CS_DEBUG_IMAGE", value);
+            assert!(
+                !CsPolicy::from_env().allow_debug_image,
+                "value {:?} must not allow the debug image",
+                value
+            );
+        }
+
+        std::env::set_var("EPHEMERALML_ALLOW_CS_DEBUG_IMAGE", "I_UNDERSTAND");
+        assert!(CsPolicy::from_env().allow_debug_image);
     }
 }

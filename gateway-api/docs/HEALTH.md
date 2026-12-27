@@ -96,7 +96,7 @@ Note: `unavailable` is not possible in single-backend mode.
 {
   "status": "ok | reconnecting | degraded | unavailable",
   "backend_connected": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "reconnect_enabled": true,
   "embedding_backend_configured": true,
   "embedding_backend_connected": false
@@ -212,3 +212,10 @@ On disconnect, it reconnects with exponential backoff + full jitter (base
 `RECONNECT_BACKOFF_BASE_MS`, capped at `RECONNECT_BACKOFF_CAP_MS`). Request
 handlers also trigger instant reconnect via an internal `Notify`. All reconnect
 attempts are bounded by a 5-second connect timeout.
+
+With the secure worker channel (`CYNTRISEC_WORKER_CHANNEL=secure`) the
+background task makes no liveness probes, because each one would be a further
+connection to the enclave. It opens the connection when the gateway starts and
+again whenever it is known to be gone, with the same backoff. A worker that went
+away without closing the connection is noticed by the next request; until then
+`/readyz` still answers `200`.

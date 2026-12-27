@@ -125,7 +125,7 @@ EXTRACTED_DIR="${TMPDIR}/ephemeralml-${TAG}-${PLATFORM}"
 
 mkdir -p "$INSTALL_DIR"
 
-for bin in ephemeralml ephemeralml-verify ephemeralml-compliance ephemeralml-orchestrator; do
+for bin in ephemeralml ephemeralml-verify ephemeralml-compliance; do
     if [ -f "${EXTRACTED_DIR}/bin/${bin}" ]; then
         cp "${EXTRACTED_DIR}/bin/${bin}" "${INSTALL_DIR}/${bin}"
         chmod +x "${INSTALL_DIR}/${bin}"

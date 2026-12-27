@@ -155,6 +155,8 @@ aliases). `layer()` returns the trust layer for any code.
 | **Issuer pinned** | Always (`https://confidentialcomputing.googleapis.com`) | Always | `jwt_validation()` line 375 |
 | **Expiry validated** | Always | Always | `jwt_validation()` line 376 |
 | **Nonce binding** | Always | Always | `verify_cs_envelope()` lines 498-505 |
+| **Hardware model** | Always (`hwmodel` must be `GCP_INTEL_TDX`) | Always | `verify_cs_envelope()` |
+| **Production image** | Yes (`dbgstat` must be `disabled-since-boot`, support attributes must contain `STABLE`) | Optional (`EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND` accepts the debug image) | `verify_cs_envelope()` |
 | **Mock feature** | Compile-time excluded (`mock` and `gcp` features are mutually exclusive) | `#[cfg(feature = "mock")]` | `client/src/lib.rs` compile_error! |
 | **Measurement pin bypass** | Forbidden (default) | Allowed with explicit env var + warning | `TdxEnvelopeVerifierBridge::new()` |
 

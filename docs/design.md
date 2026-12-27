@@ -133,9 +133,9 @@ sequenceDiagram
 ### Confidential Space Transport Attestation Flow
 
 1. The server constructs a domain-separated challenge over the X25519 handshake key, client nonce, receipt signing key, protocol/platform fields, and optional platform-evidence hash.
-2. The Confidential Space Launcher returns a fresh signed JWT carrying that challenge in `eat_nonce`.
+2. The Confidential Space Launcher returns a fresh signed JWT carrying that challenge in `eat_nonce`. The server asks for it with the transport audience, `ephemeralml-transport:` followed by the workload identity pool audience. It is never the pool audience itself: a token with the pool audience is what Google's Security Token Service exchanges for access to the model key, and this JWT goes to every client.
 3. The server sends the JWT and the bound values in a deterministic `CsTransportAttestation` CBOR envelope.
-4. The client verifies the JWT signature, issuer, expiry/freshness, `swname`, audience, and challenge binding, then applies configured image-digest, project, and zone pins.
+4. The client verifies the JWT signature, issuer, expiry/freshness, `swname`, audience (the transport audience of the pinned pool; without a pin, any transport audience), and challenge binding, then applies configured image-digest, project, and zone pins.
 5. This path does not return verified MRTD/RTMR values. `EPHEMERALML_EXPECTED_MRTD` applies to the separate raw-TDX path below, not to a `cs-tdx` Launcher-JWT envelope.
 
 ### Raw TDX Attestation Flow (Non-CS configfs-tsm Path)
@@ -413,6 +413,8 @@ fn verify_receipt_binding(
 ```
 
 ## Freshness and Replay Protection
+
+> **What is implemented:** the attested handshake of `confidential-ml-transport`. The client sends a random nonce, the enclave's evidence has to carry it, and the client compares the two (handshake protocol version 5). A nonce is good for one handshake only, so the client keeps no history of them. The tracker described below is a helper type of the client library that the handshake does not use. What this protects against, and what not, is in [`THREAT-MODEL-STRIDE.md`](THREAT-MODEL-STRIDE.md), §7.
 
 ### Client-Side Freshness Tracking
 

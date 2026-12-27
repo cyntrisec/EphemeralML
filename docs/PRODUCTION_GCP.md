@@ -84,23 +84,73 @@ Creates:
 ## Step 4: Setup KMS
 
 ```bash
-# Development (pool-wide decrypt, no image pin):
-ephemeralml gcp setup-kms --project my-project --allow-broad-binding
-
-# Production (pin KMS decrypt to a specific container image):
+# Production (KMS decrypt only for one container image):
 ephemeralml gcp setup-kms --project my-project --image-digest sha256:YOUR_DIGEST
 
+# Development (any container image that passes the provider condition):
+ephemeralml gcp setup-kms --project my-project --allow-broad-binding
+
 # Script fallback:
-# bash scripts/gcp/setup_kms.sh PROJECT REGION --allow-broad-binding
+# bash scripts/gcp/setup_kms.sh PROJECT REGION sha256:YOUR_DIGEST
 ```
 
 One of `--image-digest` or `--allow-broad-binding` is required. The CLI validates this
-before invoking the script.
+before invoking the script, and the script rejects a digest that is not `sha256:<64 hex>`.
 
-Creates:
+Creates or updates:
 - Cloud KMS key ring and crypto key
-- Workload Identity Pool and Provider
-- IAM binding: WIP → KMS decrypter role
+- Workload Identity Pool and OIDC provider. The provider accepts only attestation
+  tokens from the **production** Confidential Space image, with hardware debug
+  disabled, on an Intel TDX machine, issued in this project:
+
+  ```
+  assertion.swname == 'CONFIDENTIAL_SPACE'
+  && 'STABLE' in assertion.submods.confidential_space.support_attributes
+  && assertion.dbgstat == 'disabled-since-boot'
+  && assertion.hwmodel == 'GCP_INTEL_TDX'
+  && assertion.submods.gce.project_id == '<PROJECT>'
+  ```
+
+  Tokens from the debug image (`confidential-space-debug`) are rejected at the token
+  exchange, so a workload on the debug image cannot obtain the model key. The same
+  holds for a machine of another type: `deploy.sh` starts Intel TDX machines, and the
+  condition does not leave that to the deployment. The condition names an image
+  family and a machine type; it holds no measurement of the machine.
+
+  The provider accepts one audience, the pool audience
+  (`//iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/providers/ephemeralml-tdx`).
+  The workload asks for a token with that audience only to exchange it for the
+  model key. The token that it shows to its clients carries another audience,
+  `ephemeralml-transport:` followed by the pool audience, and the provider refuses
+  it. Do not add that audience to the provider: every client receives such a token.
+- Decrypt permission on the key:
+  - with `--image-digest`: only for
+    `principalSet://iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/attribute.image_digest/<DIGEST>`;
+  - with `--allow-broad-binding`: for the whole pool, i.e. any container image that
+    passes the provider condition. Development only; do not use it on a key that
+    protects anything but public test models.
+- Data Access (`DATA_READ`) audit logs for Cloud KMS on the project. Google keeps
+  them off by default; without them decrypt calls are not recorded anywhere. Set
+  `EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true` if audit logging is managed centrally.
+
+The script ends with a check of the resulting state (provider condition, decrypt
+bindings, audit logs) and exits non-zero if it does not match. Other principals that
+hold the role `roles/cloudkms.cryptoKeyDecrypter` on this key are reported as
+warnings. The check does not see other roles that allow decryption, nor grants made
+on the key ring or the project; review those in the project's IAM policy.
+
+**Upgrading an existing setup.** Re-running the script applies the condition to the
+existing provider and, when a digest is given, removes the pool-wide decrypt binding
+that earlier versions left on the key. Earlier versions tried to pin the image with
+the IAM condition `attribute.image_digest == '<digest>'`; Cloud IAM rejects that
+expression and the error was suppressed, so those setups have no image pin and grant
+decrypt to the whole pool. Re-run with the image digest (`--image-digest` in the CLI, the
+third argument of the script) to fix them.
+
+**GPU workloads.** The production Confidential Space image on a GPU machine
+(`confidential-space` on `a3-highgpu-1g`) meets the condition: on 2026-12-23 its token
+carried `STABLE`, `dbgstat` `disabled-since-boot` and `hwmodel` `GCP_INTEL_TDX`.
+Releasing the model key to a GPU machine under this condition has not been tried yet.
 
 **Auto-chain**: After successful setup, the CLI automatically persists KMS outputs to
 `.env.gcp` so downstream commands (`package-model`, `deploy`, `verify`) pick them up
@@ -176,8 +226,26 @@ the `ephemeral-ml-client` program, and saves the receipt to
 `/tmp/ephemeralml-receipt.json` with its public key in
 `/tmp/ephemeralml-receipt.json.pubkey`. It needs the workload identity pool
 audience, which `setup-kms` saves to `.env.gcp`; `--allow-unpinned-audience`
-skips that pin, for development only.
-`--image-digest sha256:...` also pins the deployed container image.
+skips that pin, for development only. The client expects the server's token to
+carry the transport audience made from that value (`ephemeralml-transport:`
+followed by the pool audience), not the pool audience itself: a token with the
+pool audience is the one that opens the model key, and a server before 0.3.0
+showed it to its clients. Such a server is refused, with or without the pin.
+`--image-digest sha256:...` also pins the deployed container image. Use it for
+anything but a smoke test: the image digest is the only pin that says which code
+answers. Without it the client accepts any container that runs in Confidential
+Space in the pinned project and zone, also one that whoever controls the project
+has put in place of yours. The audience does not replace it: a workload chooses
+the audience of the token it asks for.
+
+Whatever the pins, the client accepts the workload's attestation token only when it
+names the production Confidential Space image (`dbgstat` `disabled-since-boot` and
+the `STABLE` support attribute) on an Intel TDX machine (`hwmodel` `GCP_INTEL_TDX`).
+A deployment made with `deploy.sh --debug` is therefore refused; for development,
+`verify.sh --allow-debug-image` (which sets
+`EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND` for the client) accepts the debug
+image. When Google ends the support of an image version, the image loses `STABLE`
+and clients refuse it: deploy again, which takes the current image of the family.
 
 Expected output: `Inference succeeded: 384 floats returned`, and a signed receipt.
 
@@ -269,13 +337,19 @@ For production deployments, verify each layer of data destruction:
 | DEK | Automatic (`Zeroizing<Vec<u8>>`) | Included in legacy cleanup-event receipt metadata |
 | Inference buffers | Best-effort owned-buffer cleanup where ownership permits; request bytes are not independently proven erased | Included in legacy cleanup-event receipt metadata when emitted; not AIR v1 proof |
 | CVM termination | Run `teardown.sh` | `gcloud compute instances list` shows no instance |
-| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh |
+| CS image | Use `confidential-space` (NOT `-debug`) | `--image-family=confidential-space` in deploy.sh; the KMS provider condition and the client reject tokens from the debug image |
 | Cloud Logging | Production deployments should avoid plaintext/debug logging; do not rely on logs as a data-deletion boundary | Verify Cloud Logging sinks and container stdout/stderr do not contain prompts, outputs, keys, or PHI |
 | GCS artifacts | Delete after deployment if model rotation is not needed | `gsutil rm -r gs://BUCKET/models/` |
 
 **Important**: Always use the production Confidential Space image (`confidential-space`),
 not the debug image (`confidential-space-debug`). The debug image enables SSH and Cloud
-Logging of container output, which may expose inference data.
+Logging of container output, which may expose inference data. With the provider
+condition set by `setup_kms.sh`, a workload on the debug image cannot obtain the model
+key; deploying on the debug image for troubleshooting therefore needs a separate test
+key and model. The client refuses the token of a debug image as well, unless it is
+started with `EPHEMERALML_ALLOW_CS_DEBUG_IMAGE=I_UNDERSTAND`; that matters for
+deployments whose model does not come through the key (`--model-source local` or
+`gcs`).
 
 The legacy `destroy_evidence` field is useful for reporting cleanup actions, but it is
 not cryptographic proof of deletion and is not part of frozen AIR v1.
@@ -302,7 +376,7 @@ not cryptographic proof of deletion and is not part of frozen AIR v1.
 | `EPHEMERALML_GCS_BUCKET` | gcs/gcs-kms | GCS bucket name |
 | `EPHEMERALML_GCP_MODEL_PREFIX` | gcs/gcs-kms | GCS path prefix |
 | `EPHEMERALML_GCP_KMS_KEY` | gcs-kms | Cloud KMS key resource name |
-| `EPHEMERALML_GCP_WIP_AUDIENCE` | gcs-kms | WIP audience for STS exchange |
+| `EPHEMERALML_GCP_WIP_AUDIENCE` | Confidential Space, gcs-kms | WIP audience. Used as it is for the STS exchange (gcs-kms). The attestation token shown to clients carries `ephemeralml-transport:` followed by it. |
 | `EPHEMERALML_EXPECTED_MODEL_HASH` | gcs/gcs-kms | SHA-256 of plaintext weights |
 | `EPHEMERALML_MODEL_SIGNING_PUBKEY` | Yes for `gcs`/`gcs-kms` | Ed25519 public key (hex, 64 chars) for signed manifest verification. Unsigned models require `EPHEMERALML_ALLOW_UNSIGNED_MODELS=I_UNDERSTAND` and are PoC-only. |
 | `EPHEMERALML_LOG_FORMAT` | Optional | Set to `json` for structured JSON logs |

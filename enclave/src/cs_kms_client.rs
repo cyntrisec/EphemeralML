@@ -45,6 +45,11 @@ struct KmsDecryptResponse {
 /// This is the preferred path when running inside Confidential Space, as it
 /// avoids quote generation and the Cloud Attestation API entirely — the
 /// Launcher has already attested the workload and issues OIDC tokens directly.
+///
+/// The Launcher token that this client asks for carries the workload identity
+/// pool audience and is good for access to the model key. It goes to Google's
+/// Security Token Service and nowhere else. The token that clients receive in
+/// the transport handshake has an audience of its own (`cs_transport_bridge`).
 pub struct CsKmsClient {
     http: reqwest::Client,
     cs_token: CsTokenClient,
@@ -339,6 +344,62 @@ mod tests {
             "Error should mention KMS denial: {}",
             err
         );
+
+        // Cleanup
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// The token for the key exchange is asked from the Launcher with the pool
+    /// audience itself, the one the identity provider accepts. It is not the
+    /// audience of the token that clients receive in the handshake.
+    #[tokio::test]
+    async fn decrypt_requests_the_pool_audience() {
+        use crate::test_helpers::{start_recording_launcher, MockHttpServer};
+
+        let dir = std::env::temp_dir().join(format!("cs_kms_aud_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let socket_path = dir.join("launcher.sock");
+        let socket_str = socket_path.to_str().unwrap().to_string();
+
+        let pool = "//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/pool/providers/prov";
+        let request = start_recording_launcher(&socket_str, "header.payload.signature").await;
+
+        let http_server = MockHttpServer::start(vec![
+            // STS exchange
+            (
+                200,
+                r#"{"access_token":"fed-tok","token_type":"Bearer","expires_in":3600}"#.to_string(),
+            ),
+            // KMS decrypt
+            (
+                200,
+                format!(r#"{{"plaintext":"{}"}}"#, BASE64.encode(b"dek")),
+            ),
+        ])
+        .await;
+
+        let client = CsKmsClient::with_test_config(
+            pool,
+            CsTokenClient::with_socket_path(&socket_str),
+            &http_server.base_url,
+        );
+        let plaintext = client
+            .decrypt(
+                "projects/p/locations/l/keyRings/kr/cryptoKeys/k",
+                b"wrapped-dek",
+            )
+            .await
+            .unwrap();
+        assert_eq!(plaintext, b"dek");
+
+        let request = request.await.unwrap();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["audience"], pool);
+        assert!(!ephemeral_ml_common::is_cs_transport_audience(
+            body["audience"].as_str().unwrap()
+        ));
 
         // Cleanup
         let _ = std::fs::remove_file(&socket_path);
