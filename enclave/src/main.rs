@@ -258,6 +258,8 @@ struct Args {
     gcp_kms_key: Option<String>,
 
     /// Workload Identity Pool audience for STS token exchange (GCP mode, gcs-kms).
+    /// In Confidential Space the audience of the attestation token shown to
+    /// clients is derived from it.
     /// Format: //iam.googleapis.com/projects/N/locations/global/workloadIdentityPools/POOL/providers/PROV
     #[arg(long, env = "EPHEMERALML_GCP_WIP_AUDIENCE")]
     gcp_wip_audience: Option<String>,
@@ -1642,12 +1644,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 } else if cs_mode {
                     // CS mode without configfs-tsm: use Launcher JWT for transport attestation.
-                    // The WIP audience is needed for the JWT audience field.
+                    // Its audience is derived from the WIP audience. It is never the WIP
+                    // audience itself: every client receives this token, and a token with
+                    // the WIP audience can be exchanged for access to the model key.
                     let wip_audience = args.gcp_wip_audience.as_deref().unwrap_or_default();
                     if wip_audience.is_empty() {
                         return Err("CS mode transport attestation requires --gcp-wip-audience \
                             (or EPHEMERALML_GCP_WIP_AUDIENCE) for the Launcher JWT audience."
                             .into());
+                    }
+                    let transport_audience_len =
+                        ephemeral_ml_common::cs_transport_audience(wip_audience).len();
+                    if transport_audience_len > ephemeral_ml_common::CS_AUDIENCE_MAX_BYTES {
+                        return Err(format!(
+                            "--gcp-wip-audience is too long: the audience of the transport \
+                             attestation token would be {} bytes, and the Confidential Space \
+                             token endpoint takes at most {}.",
+                            transport_audience_len,
+                            ephemeral_ml_common::CS_AUDIENCE_MAX_BYTES
+                        )
+                        .into());
                     }
                     info!(
                         step = "transport_bridge",

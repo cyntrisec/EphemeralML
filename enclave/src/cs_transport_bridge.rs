@@ -9,10 +9,19 @@
 //! the JWT in a `CsTransportAttestation` envelope (deterministic CBOR) that
 //! binds the JWT to the SecureChannel handshake via nonce and DH public key.
 //!
+//! Every client that connects receives this JWT, and it travels before the
+//! channel is encrypted. It therefore never carries the workload identity pool
+//! audience: a token with that audience is what Google's Security Token Service
+//! exchanges for access to the model key (`cs_kms_client`). The bridge asks the
+//! Launcher for the transport audience instead
+//! (`ephemeral_ml_common::cs_transport_audience`).
+//!
 //! Requires feature: `gcp`
 
 use crate::cs_token_client::CsTokenClient;
-use ephemeral_ml_common::{cs_attestation_challenge, CsTransportAttestation, CS_TDX_PLATFORM};
+use ephemeral_ml_common::{
+    cs_attestation_challenge, cs_transport_audience, CsTransportAttestation, CS_TDX_PLATFORM,
+};
 
 /// Bridge from CS Launcher JWT attestation to cml-transport's `AttestationProvider`.
 ///
@@ -23,7 +32,9 @@ use ephemeral_ml_common::{cs_attestation_challenge, CsTransportAttestation, CS_T
 pub struct CsTransportAttestationBridge {
     token_client: CsTokenClient,
     receipt_public_key: [u8; 32],
-    wip_audience: String,
+    /// Audience of the token shown to clients: derived from the workload
+    /// identity pool audience, never the pool audience itself.
+    transport_audience: String,
     platform_evidence_hash: Option<[u8; 32]>,
 }
 
@@ -32,12 +43,14 @@ impl CsTransportAttestationBridge {
     ///
     /// # Arguments
     /// * `receipt_public_key` — Ed25519 public key for receipt signing (32 bytes)
-    /// * `wip_audience` — Workload Identity Pool audience for the Launcher JWT
+    /// * `wip_audience` — Workload Identity Pool audience of the deployment. The
+    ///   Launcher JWT that clients receive carries the transport audience derived
+    ///   from it, not this value.
     pub fn new(receipt_public_key: [u8; 32], wip_audience: String) -> Self {
         Self {
             token_client: CsTokenClient::new(),
             receipt_public_key,
-            wip_audience,
+            transport_audience: cs_transport_audience(&wip_audience),
             platform_evidence_hash: None,
         }
     }
@@ -52,7 +65,7 @@ impl CsTransportAttestationBridge {
         Self {
             token_client,
             receipt_public_key,
-            wip_audience,
+            transport_audience: cs_transport_audience(&wip_audience),
             platform_evidence_hash: None,
         }
     }
@@ -112,10 +125,11 @@ impl confidential_ml_transport::AttestationProvider for CsTransportAttestationBr
         })?;
         let nonces = vec![challenge];
 
-        // Fetch a fresh Launcher JWT with the handshake nonce bound.
+        // Fetch a fresh Launcher JWT with the handshake nonce bound. Its
+        // audience is the transport audience: this token leaves the workload.
         let jwt = self
             .token_client
-            .get_token(&self.wip_audience, nonces)
+            .get_token(&self.transport_audience, nonces)
             .await
             .map_err(|e| {
                 confidential_ml_transport::error::AttestError::GenerationFailed(format!(
@@ -257,6 +271,54 @@ mod tests {
 
         // Validate structure
         envelope.validate_structure().unwrap();
+
+        // Cleanup
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// The token that clients receive must not be the one that Google's token
+    /// service exchanges for access to the model key. The bridge asks the
+    /// Launcher for the transport audience, never for the pool audience.
+    #[tokio::test]
+    async fn test_cs_bridge_requests_the_transport_audience() {
+        let dir = std::env::temp_dir().join(format!("cs_bridge_aud_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let socket_path = dir.join("launcher.sock");
+        let socket_str = socket_path.to_str().unwrap();
+
+        let pool = "//iam.googleapis.com/projects/12345/locations/global/workloadIdentityPools/pool/providers/prov";
+        let test_nonce = b"test-handshake-nonce-32bytes!!!!";
+        let handshake_pk = [0xBB; 32];
+        let challenge = cs_attestation_challenge(
+            CS_TDX_PLATFORM,
+            1,
+            &handshake_pk,
+            &[0xAA; 32],
+            test_nonce,
+            None,
+        )
+        .unwrap();
+        let jwt = make_test_jwt(&[&challenge]);
+
+        let request = crate::test_helpers::start_recording_launcher(socket_str, &jwt).await;
+
+        let bridge = CsTransportAttestationBridge::with_token_client(
+            CsTokenClient::with_socket_path(socket_str),
+            [0xAA; 32],
+            pool.to_string(),
+        );
+        bridge
+            .attest(None, Some(test_nonce), Some(&handshake_pk))
+            .await
+            .unwrap();
+
+        let request = request.await.unwrap();
+        let body = request.split_once("\r\n\r\n").unwrap().1;
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["audience"], format!("ephemeralml-transport:{pool}"));
+        assert_ne!(body["audience"], pool);
+        assert_eq!(body["nonces"], serde_json::json!([challenge]));
 
         // Cleanup
         let _ = std::fs::remove_file(&socket_path);
