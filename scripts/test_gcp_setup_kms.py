@@ -38,6 +38,7 @@ EXPECTED_CONDITION = (
     "assertion.swname == 'CONFIDENTIAL_SPACE' && "
     "'STABLE' in assertion.submods.confidential_space.support_attributes && "
     "assertion.dbgstat == 'disabled-since-boot' && "
+    "assertion.hwmodel == 'GCP_INTEL_TDX' && "
     f"assertion.submods.gce.project_id == '{PROJECT}'"
 )
 MUTATING = (

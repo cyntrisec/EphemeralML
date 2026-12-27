@@ -101,17 +101,21 @@ Creates or updates:
 - Cloud KMS key ring and crypto key
 - Workload Identity Pool and OIDC provider. The provider accepts only attestation
   tokens from the **production** Confidential Space image, with hardware debug
-  disabled, issued in this project:
+  disabled, on an Intel TDX machine, issued in this project:
 
   ```
   assertion.swname == 'CONFIDENTIAL_SPACE'
   && 'STABLE' in assertion.submods.confidential_space.support_attributes
   && assertion.dbgstat == 'disabled-since-boot'
+  && assertion.hwmodel == 'GCP_INTEL_TDX'
   && assertion.submods.gce.project_id == '<PROJECT>'
   ```
 
   Tokens from the debug image (`confidential-space-debug`) are rejected at the token
-  exchange, so a workload on the debug image cannot obtain the model key.
+  exchange, so a workload on the debug image cannot obtain the model key. The same
+  holds for a machine of another type: `deploy.sh` starts Intel TDX machines, and the
+  condition does not leave that to the deployment. The condition names an image
+  family and a machine type; it holds no measurement of the machine.
 - Decrypt permission on the key:
   - with `--image-digest`: only for
     `principalSet://iam.googleapis.com/projects/<NUMBER>/locations/global/workloadIdentityPools/ephemeralml-pool/attribute.image_digest/<DIGEST>`;
@@ -136,8 +140,8 @@ third argument of the script) to fix them.
 
 **GPU workloads.** The production Confidential Space image on a GPU machine
 (`confidential-space` on `a3-highgpu-1g`) meets the condition: on 2026-12-23 its token
-carried `STABLE` and `dbgstat` `disabled-since-boot`. Releasing the model key to a GPU
-machine under this condition has not been tried yet.
+carried `STABLE`, `dbgstat` `disabled-since-boot` and `hwmodel` `GCP_INTEL_TDX`.
+Releasing the model key to a GPU machine under this condition has not been tried yet.
 
 **Auto-chain**: After successful setup, the CLI automatically persists KMS outputs to
 `.env.gcp` so downstream commands (`package-model`, `deploy`, `verify`) pick them up

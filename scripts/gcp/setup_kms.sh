@@ -6,8 +6,9 @@
 #   - Workload Identity Pool + OIDC provider for Confidential Space attestation.
 #     The provider accepts only tokens from the production Confidential Space
 #     image (swname CONFIDENTIAL_SPACE with the STABLE support attribute), with
-#     hardware debug disabled since boot, issued in this project. Tokens from the
-#     Confidential Space debug image are rejected.
+#     hardware debug disabled since boot, on an Intel TDX machine (hwmodel
+#     GCP_INTEL_TDX), issued in this project. Tokens from the Confidential Space
+#     debug image, and from machines of another type, are rejected.
 #   - Decrypt permission on the key:
 #       IMAGE_DIGEST            -> only principalSet://.../attribute.image_digest/<digest>
 #       --allow-broad-binding   -> every workload that passes the provider condition,
@@ -75,7 +76,10 @@ DECRYPT_ROLE="roles/cloudkms.cryptoKeyDecrypter"
 ATTRIBUTE_MAPPING="google.subject=assertion.sub,attribute.image_digest=assertion.submods.container.image_digest,attribute.gpu_cc_mode=assertion.submods.nvidia_gpu.cc_mode"
 # The debug image carries no STABLE support attribute and reports dbgstat "enabled";
 # the production image reports STABLE and "disabled-since-boot".
-ATTRIBUTE_CONDITION="assertion.swname == 'CONFIDENTIAL_SPACE' && 'STABLE' in assertion.submods.confidential_space.support_attributes && assertion.dbgstat == 'disabled-since-boot' && assertion.submods.gce.project_id == '${PROJECT}'"
+# Google's token reference lists further hardware models for this issuer, among
+# them GCP_SHIELDED_VM, a machine type without memory encryption. deploy.sh starts
+# Intel TDX machines; their tokens say GCP_INTEL_TDX on CPU and on GPU machine types.
+ATTRIBUTE_CONDITION="assertion.swname == 'CONFIDENTIAL_SPACE' && 'STABLE' in assertion.submods.confidential_space.support_attributes && assertion.dbgstat == 'disabled-since-boot' && assertion.hwmodel == 'GCP_INTEL_TDX' && assertion.submods.gce.project_id == '${PROJECT}'"
 
 # Never wait for an interactive prompt.
 gc() { CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud "$@"; }
@@ -267,7 +271,7 @@ ACTUAL_CONDITION="$(gc iam workload-identity-pools providers describe "${PROVIDE
     --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
     --format='value(attributeCondition)')"
 if [[ "${ACTUAL_CONDITION}" == "${ATTRIBUTE_CONDITION}" ]]; then
-    ok "provider accepts only the production Confidential Space image without debug, in ${PROJECT}"
+    ok "provider accepts only the production Confidential Space image without debug, on an Intel TDX machine, in ${PROJECT}"
 else
     bad "provider condition is '${ACTUAL_CONDITION}', expected '${ATTRIBUTE_CONDITION}'"
 fi
