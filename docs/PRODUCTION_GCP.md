@@ -131,7 +131,8 @@ existing provider and, when a digest is given, removes the pool-wide decrypt bin
 that earlier versions left on the key. Earlier versions tried to pin the image with
 the IAM condition `attribute.image_digest == '<digest>'`; Cloud IAM rejects that
 expression and the error was suppressed, so those setups have no image pin and grant
-decrypt to the whole pool. Re-run with `--image-digest` to fix them.
+decrypt to the whole pool. Re-run with the image digest (`--image-digest` in the CLI, the
+third argument of the script) to fix them.
 
 **GPU workloads.** The production Confidential Space image on a GPU machine
 (`confidential-space` on `a3-highgpu-1g`) meets the condition: on 2026-12-23 its token
