@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy the Cluster A v1.6 AWS worker stack and start the local customer proxy.
+# Deploy the Cluster A v1.7 AWS worker stack and start the local customer proxy.
 #
 # This automates steps 1-5 of the customer E2E runbook:
 #   1. Set release values
@@ -15,7 +15,7 @@ set -euo pipefail
 AWS_REGION_NAME="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-RELEASE_TAG="v1.6"
+RELEASE_TAG="v1.7"
 MODEL_ID="stage-0"
 MODEL_URI="s3://cyntrisec-placeholder-models/stage-0-minilm"
 INSTANCE_TYPE="m5.xlarge"
@@ -31,18 +31,18 @@ PROXY_PORT="4000"
 
 TEMPLATE_BODY_PATH="${CYNTRISEC_WORKER_TEMPLATE_BODY:-${PROJECT_ROOT}/deploy/aws/v1/worker.yaml}"
 TEMPLATE_URL="${CYNTRISEC_WORKER_TEMPLATE_URL:-}"
-ENCLAVE_IMAGE_SHA384="cb522223eebc335a2ebca329c076f4cd7eeb10db824bd853bee6db9706301645ad3dd71228038bbe805b7a8212cdb024"
+ENCLAVE_IMAGE_SHA384="d047489b0260dc57f92cb50f7bad1ac3778b0e4e8474ad74d252d56147f6f022fa693792912be152c688b4489f44f36b"
 ENCLAVE_PCR1_SHA384="4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493"
-ENCLAVE_PCR2_SHA384="0216e427b4381a540d4895542e3acd4ed248679d008c61754e4a79bc27a8344792d9b925bfa4adf47215b3e5fc00b59a"
+ENCLAVE_PCR2_SHA384="f224643e61ca1637b479692c036c3dc6a6367c81518ff3f43611f42f64c5b6d7344e6943765552ebe5ef127218ba686a"
 
 usage() {
     cat <<'USAGE'
 Usage:
-  bash scripts/aws/start_customer_proxy_v16.sh [options]
+  bash scripts/aws/start_customer_proxy_v17.sh [options]
 
 Options:
-  --stack-name NAME       CloudFormation stack name. Default: cyntrisec-e2e-v16-<timestamp>
-  --bucket-name NAME      Evidence bucket name. Default: cyntrisec-e2e-v16-<account>-<timestamp>
+  --stack-name NAME       CloudFormation stack name. Default: cyntrisec-e2e-v17-<timestamp>
+  --bucket-name NAME      Evidence bucket name. Default: cyntrisec-e2e-v17-<account>-<timestamp>
   --access-cidr CIDR      CIDR allowed to reach the worker NLB. Default: current public IP /32
   --evidence-reader-principal-arn ARN
                           IAM user/role allowed to read retained evidence bundles after teardown.
@@ -124,10 +124,10 @@ account_id="$(printf '%s\n' "$caller_json" | jq -r '.Account')"
 caller_arn="$(printf '%s\n' "$caller_json" | jq -r '.Arn')"
 
 if [[ -z "$STACK_NAME" ]]; then
-    STACK_NAME="cyntrisec-e2e-v16-${timestamp}"
+    STACK_NAME="cyntrisec-e2e-v17-${timestamp}"
 fi
 if [[ -z "$BUCKET_NAME" ]]; then
-    BUCKET_NAME="cyntrisec-e2e-v16-${account_id}-${timestamp}"
+    BUCKET_NAME="cyntrisec-e2e-v17-${account_id}-${timestamp}"
 fi
 if [[ -z "$ACCESS_CIDR" ]]; then
     current_ip="$(curl -fsS https://checkip.amazonaws.com | tr -d '\n')"
