@@ -153,6 +153,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A rehearsal runs from a branch, and a branch name may contain a slash, which an image tag cannot.
+      - name: Image tag
+        id: image-tag
+        run: echo "tag=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push GCP image
         uses: docker/build-push-action@v7
         with:
@@ -160,7 +165,7 @@ jobs:
           file: Dockerfile.gcp
           push: ${{ github.event_name == 'push' }}
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.image-tag.outputs.tag }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
 
   release:
