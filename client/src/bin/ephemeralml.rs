@@ -776,4 +776,28 @@ mod tests {
         };
         assert!(args.show_input_preview);
     }
+
+    #[test]
+    fn gcp_setup_kms_takes_a_digest_or_the_broad_binding_not_both() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let setup_kms = |extra: &[&str]| {
+            let mut argv = vec!["ephemeralml", "gcp", "setup-kms", "--project", "my-proj"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+
+        assert!(setup_kms(&["--image-digest", &digest]).is_ok());
+        assert!(setup_kms(&["--allow-broad-binding"]).is_ok());
+
+        for both in [
+            ["--image-digest", &digest, "--allow-broad-binding"],
+            ["--allow-broad-binding", "--image-digest", &digest],
+        ] {
+            let err = match setup_kms(&both) {
+                Ok(_) => panic!("{both:?} must not parse"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
 }

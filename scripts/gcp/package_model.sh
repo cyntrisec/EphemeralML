@@ -14,13 +14,16 @@
 #
 # Usage:
 #   bash scripts/gcp/package_model.sh <model_dir> <gcs_prefix> [--model-id ID] [--version VER] [--format FMT]
+#                                     [--kms-key KEY] [--bucket BUCKET]
 #   bash scripts/gcp/package_model.sh test_assets/minilm models/minilm
 #   bash scripts/gcp/package_model.sh test_assets/minilm models/minilm --dry-run
 #   bash scripts/gcp/package_model.sh /path/to/llama models/llama --format gguf --model-id llama-8b
 #
 # Requires:
 #   - openssl, python3 (with cryptography), jq
-#   - GCP_KMS_KEY, GCP_BUCKET env vars (from setup_kms.sh)
+#   - GCP_KMS_KEY, GCP_BUCKET env vars (from setup_kms.sh), or --kms-key and
+#     --bucket. The options win over the environment and over .env.gcp, which
+#     this script loads and which may name another key.
 #   - EPHEMERALML_MODEL_SIGNING_KEY (hex Ed25519 private key) — generates if not set
 #
 # Outputs:
@@ -45,6 +48,8 @@ MODEL_VERSION="v1.0.0"
 MODEL_FORMAT="safetensors"
 DRY_RUN=false
 REUSE_EXISTING=true
+KMS_KEY_ARG=""
+BUCKET_ARG=""
 UPLOAD_TIMEOUT_SECONDS="${EPHEMERALML_GCP_UPLOAD_TIMEOUT_SECONDS:-900}"
 
 # Parse optional args
@@ -53,6 +58,8 @@ while [[ $# -gt 0 ]]; do
         --model-id)  MODEL_ID="$2"; shift 2 ;;
         --version)   MODEL_VERSION="$2"; shift 2 ;;
         --format)    MODEL_FORMAT="$2"; shift 2 ;;
+        --kms-key)   KMS_KEY_ARG="$2"; shift 2 ;;
+        --bucket)    BUCKET_ARG="$2"; shift 2 ;;
         --dry-run)   DRY_RUN=true; shift ;;
         --no-reuse-existing) REUSE_EXISTING=false; shift ;;
         --reuse-existing) REUSE_EXISTING=true; shift ;;
@@ -96,13 +103,13 @@ else
 fi
 
 if ! $DRY_RUN; then
-    KMS_KEY="${GCP_KMS_KEY:-${EPHEMERALML_GCP_KMS_KEY:-}}"
-    KMS_KEY="${KMS_KEY:?Set GCP_KMS_KEY or EPHEMERALML_GCP_KMS_KEY (from setup_kms.sh)}"
-    BUCKET="${GCP_BUCKET:-${EPHEMERALML_GCS_BUCKET:-}}"
-    BUCKET="${BUCKET:?Set GCP_BUCKET or EPHEMERALML_GCS_BUCKET (from setup_kms.sh)}"
+    KMS_KEY="${KMS_KEY_ARG:-${GCP_KMS_KEY:-${EPHEMERALML_GCP_KMS_KEY:-}}}"
+    KMS_KEY="${KMS_KEY:?Pass --kms-key or set GCP_KMS_KEY or EPHEMERALML_GCP_KMS_KEY (from setup_kms.sh)}"
+    BUCKET="${BUCKET_ARG:-${GCP_BUCKET:-${EPHEMERALML_GCS_BUCKET:-}}}"
+    BUCKET="${BUCKET:?Pass --bucket or set GCP_BUCKET or EPHEMERALML_GCS_BUCKET (from setup_kms.sh)}"
 else
-    KMS_KEY="${GCP_KMS_KEY:-${EPHEMERALML_GCP_KMS_KEY:-projects/test/locations/global/keyRings/kr/cryptoKeys/key}}"
-    BUCKET="${GCP_BUCKET:-${EPHEMERALML_GCS_BUCKET:-dry-run-bucket}}"
+    KMS_KEY="${KMS_KEY_ARG:-${GCP_KMS_KEY:-${EPHEMERALML_GCP_KMS_KEY:-projects/test/locations/global/keyRings/kr/cryptoKeys/key}}}"
+    BUCKET="${BUCKET_ARG:-${GCP_BUCKET:-${EPHEMERALML_GCS_BUCKET:-dry-run-bucket}}}"
 fi
 
 TMPDIR=$(mktemp -d)

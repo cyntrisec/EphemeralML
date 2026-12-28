@@ -6,6 +6,17 @@
 #   bash scripts/gcp/e2e_kms_test.sh --project PROJECT_ID [--zone ZONE] [--skip-setup]
 #
 # Outputs: evidence/ directory with receipts, logs, attestation artifacts
+#
+# The run has its own key (model-dek-e2e) and its own model path
+# (models/e2e-minilm). The image is built during the run, so its digest is not
+# known when the key is set up, and the key is opened to every container image
+# that passes the provider condition. That is acceptable for the public test
+# model; do not run this script on a model that has to stay private. The default
+# key (model-dek) and the default path (models/minilm) are not touched: who may
+# use the default key stays as the last setup_kms.sh run left it.
+#
+# The run does replace the instance that deploy.sh manages (ephemeralml-cvm) and
+# deletes it at the end.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,6 +31,9 @@ REGION="us-central1"
 SKIP_SETUP=false
 MODEL_DIR="${PROJECT_DIR}/test_assets/minilm"
 EVIDENCE_DIR="${PROJECT_DIR}/evidence"
+# See the header: the names that keep a run apart from a production setup.
+E2E_KMS_KEY_NAME="model-dek-e2e"
+E2E_MODEL_PREFIX="models/e2e-minilm"
 
 # Parse args
 while [[ $# -gt 0 ]]; do
@@ -71,11 +85,14 @@ if $SKIP_SETUP; then
 else
     echo "[1/7] Setting up KMS + WIP infrastructure..."
     export GOOGLE_CLOUD_PROJECT="${PROJECT}"
-    bash "${SCRIPT_DIR}/setup_kms.sh" "${PROJECT}" "${REGION}" "--allow-broad-binding" 2>&1 | tee "${EVIDENCE_DIR}/setup_kms_log.txt"
+    # --allow-broad-binding: the image digest is not known until after the Docker
+    # build. --key: on the E2E's own key, never on the default one.
+    bash "${SCRIPT_DIR}/setup_kms.sh" "${PROJECT}" "${REGION}" "--allow-broad-binding" \
+        --key "${E2E_KMS_KEY_NAME}" 2>&1 | tee "${EVIDENCE_DIR}/setup_kms_log.txt"
 
     # Extract outputs from setup_kms.sh
     KEYRING="ephemeralml"
-    KEY="model-dek"
+    KEY="${E2E_KMS_KEY_NAME}"
     POOL="ephemeralml-pool"
     PROVIDER="ephemeralml-tdx"
     PROJECT_NUMBER=$(gcloud projects describe "${PROJECT}" --format='value(projectNumber)')
@@ -90,7 +107,10 @@ echo
 # Step 2: Encrypt model and upload to GCS
 # ---------------------------------------------------------------------------
 echo "[2/7] Packaging model with manifest and uploading to GCS..."
-bash "${SCRIPT_DIR}/package_model.sh" "${MODEL_DIR}" "models/minilm" 2>&1 | tee "${EVIDENCE_DIR}/package_model_log.txt"
+# The key and the bucket go in as options: package_model.sh loads .env.gcp, which
+# may name the default key, and options win over it.
+bash "${SCRIPT_DIR}/package_model.sh" "${MODEL_DIR}" "${E2E_MODEL_PREFIX}" \
+    --kms-key "${GCP_KMS_KEY}" --bucket "${GCP_BUCKET}" 2>&1 | tee "${EVIDENCE_DIR}/package_model_log.txt"
 
 # Extract model hash from package_model.sh output.
 # Match "SHA-256: <64 hex chars>" to avoid false matches on other lines.
@@ -125,7 +145,7 @@ DEPLOY_ARGS=(
     --kms-key "${GCP_KMS_KEY}"
     --wip-audience "${GCP_WIP_AUDIENCE}"
     --bucket "${GCP_BUCKET}"
-    --model-prefix "models/minilm"
+    --model-prefix "${E2E_MODEL_PREFIX}"
     --model-hash "${EXPECTED_MODEL_HASH}"
 )
 if [[ -n "${MODEL_SIGNING_PUBKEY:-}" ]]; then
@@ -176,7 +196,7 @@ bash "${SCRIPT_DIR}/deploy.sh" \
     --kms-key "${GCP_KMS_KEY}" \
     --wip-audience "${GCP_WIP_AUDIENCE}" \
     --bucket "${GCP_BUCKET}" \
-    --model-prefix "models/minilm" \
+    --model-prefix "${E2E_MODEL_PREFIX}" \
     --model-hash "${WRONG_HASH}" \
     --skip-build \
     2>&1 | tee "${EVIDENCE_DIR}/negative_deploy_log.txt"

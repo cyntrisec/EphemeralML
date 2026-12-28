@@ -19,10 +19,15 @@
 # Then it checks the resulting state and exits non-zero if a check fails.
 #
 # Usage:
-#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] (IMAGE_DIGEST | --allow-broad-binding)
+#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] (IMAGE_DIGEST | --allow-broad-binding) [--key NAME]
 #
 # Defaults: PROJECT_ID=$EPHEMERALML_GCP_PROJECT, $GOOGLE_CLOUD_PROJECT or "ephemeralml";
 # REGION="us-central1".
+#
+# --key NAME sets up another key of the same keyring instead of the default
+# "model-dek"; the decrypt permission is then granted on that key only. The
+# end-to-end scripts use it for their own test key, so that a test run does not
+# change who may use the default key.
 #
 # Re-running on an existing project migrates it: the existing provider gets the
 # condition, and, when IMAGE_DIGEST is given, the pool-wide decrypt binding left
@@ -64,10 +69,30 @@ else
     echo "       For development, pass --allow-broad-binding instead of a digest." >&2
     exit 1
 fi
+KEY="model-dek"
+shift "$(( $# < 3 ? $# : 3 ))"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --key)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --key needs a key name." >&2
+                exit 1
+            fi
+            KEY="$2"
+            shift 2 ;;
+        *)
+            echo "ERROR: unexpected argument '$1'." >&2
+            echo "       Usage: bash scripts/gcp/setup_kms.sh PROJECT REGION (sha256:DIGEST | --allow-broad-binding) [--key NAME]" >&2
+            exit 1 ;;
+    esac
+done
+if [[ ! "${KEY}" =~ ^[A-Za-z0-9_-]{1,63}$ ]]; then
+    echo "ERROR: --key must be 1 to 63 letters, digits, '_' or '-', got '${KEY}'." >&2
+    exit 1
+fi
 SKIP_AUDIT_LOG_SETUP="${EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP:-false}"
 
 KEYRING="ephemeralml"
-KEY="model-dek"
 POOL="ephemeralml-pool"
 PROVIDER="ephemeralml-tdx"
 BUCKET="ephemeralml-models-${PROJECT}"

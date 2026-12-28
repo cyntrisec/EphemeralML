@@ -17,6 +17,17 @@
 #   --model-format FORMAT   Model format: safetensors or gguf (default: safetensors)
 #
 # Outputs: evidence/mvp-{TIMESTAMP}/ with receipt, pubkey, logs, compliance bundle
+#
+# The run has its own key (model-dek-e2e) and its own model path
+# (models/e2e-minilm). The image is built during the run, so its digest is not
+# known when the key is set up, and the key is opened to every container image
+# that passes the provider condition. That is acceptable for the public test
+# model; do not run this script on a model that has to stay private. The default
+# key (model-dek) and the default path (models/minilm) are not touched: who may
+# use the default key stays as the last setup_kms.sh run left it.
+#
+# The run does replace the instance that deploy.sh manages (ephemeralml-cvm, or
+# ephemeralml-gpu with a GPU) and deletes it at the end.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +49,9 @@ SKIP_TEARDOWN=false
 MODEL_DIR="${PROJECT_DIR}/test_assets/minilm"
 MODEL_FORMAT="safetensors"
 AIR_V1_VERIFY_STRICT="${EPHEMERALML_REQUIRE_AIR_V1_VERIFY:-true}"
+# See the header: the names that keep a run apart from a production setup.
+E2E_KMS_KEY_NAME="model-dek-e2e"
+E2E_MODEL_PREFIX="models/e2e-minilm"
 
 # Parse args
 while [[ $# -gt 0 ]]; do
@@ -117,13 +131,14 @@ if $SKIP_SETUP; then
     fi
     step_pass
 else
-    # Use --allow-broad-binding: image digest is not known until after Docker build.
-    # Production deployments should re-run setup_kms.sh with the actual digest.
+    # --allow-broad-binding: the image digest is not known until after the Docker
+    # build. --key: on the E2E's own key, never on the default one.
     if bash "${SCRIPT_DIR}/setup_kms.sh" "${PROJECT}" "${REGION}" "--allow-broad-binding" \
+        --key "${E2E_KMS_KEY_NAME}" \
         2>&1 | tee "${EVIDENCE_DIR}/setup_kms_log.txt"; then
 
         KEYRING="ephemeralml"
-        KEY="model-dek"
+        KEY="${E2E_KMS_KEY_NAME}"
         POOL="ephemeralml-pool"
         PROVIDER="ephemeralml-tdx"
         PROJECT_NUMBER=$(gcloud projects describe "${PROJECT}" --format='value(projectNumber)')
@@ -145,7 +160,10 @@ echo
 # [2/10] Package Model
 # ---------------------------------------------------------------------------
 echo "[2/${STEP_COUNT}] Packaging model..."
-if bash "${SCRIPT_DIR}/package_model.sh" "${MODEL_DIR}" "models/minilm" \
+# The key and the bucket go in as options: package_model.sh loads .env.gcp, which
+# may name the default key, and options win over it.
+if bash "${SCRIPT_DIR}/package_model.sh" "${MODEL_DIR}" "${E2E_MODEL_PREFIX}" \
+    --kms-key "${GCP_KMS_KEY:-}" --bucket "${GCP_BUCKET:-}" \
     2>&1 | tee "${EVIDENCE_DIR}/package_model_log.txt"; then
 
     EXPECTED_MODEL_HASH="$(grep -oP 'SHA-256:\s+\K[0-9a-fA-F]{64}' \
@@ -178,7 +196,7 @@ DEPLOY_ARGS=(
     --kms-key "${GCP_KMS_KEY}"
     --wip-audience "${GCP_WIP_AUDIENCE}"
     --bucket "${GCP_BUCKET:-}"
-    --model-prefix "models/minilm"
+    --model-prefix "${E2E_MODEL_PREFIX}"
     --model-hash "${EXPECTED_MODEL_HASH}"
 )
 [[ -n "${GPU_FLAG}" ]] && DEPLOY_ARGS+=("${GPU_FLAG}")
@@ -387,7 +405,7 @@ bash "${SCRIPT_DIR}/deploy.sh" \
     --kms-key "${GCP_KMS_KEY}" \
     --wip-audience "${GCP_WIP_AUDIENCE}" \
     --bucket "${GCP_BUCKET:-}" \
-    --model-prefix "models/minilm" \
+    --model-prefix "${E2E_MODEL_PREFIX}" \
     --model-hash "${WRONG_HASH}" \
     --skip-build \
     ${GPU_FLAG} \
@@ -417,7 +435,7 @@ bash "${SCRIPT_DIR}/deploy.sh" \
     --kms-key "${WRONG_KEY}" \
     --wip-audience "${GCP_WIP_AUDIENCE}" \
     --bucket "${GCP_BUCKET:-}" \
-    --model-prefix "models/minilm" \
+    --model-prefix "${E2E_MODEL_PREFIX}" \
     --model-hash "${EXPECTED_MODEL_HASH}" \
     --skip-build \
     ${GPU_FLAG} \

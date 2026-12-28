@@ -414,6 +414,21 @@ fn setup_kms_args_with_image_digest() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn setup_kms_args_rejects_digest_together_with_broad_binding() {
+    let dir = temp_dir("kms_both_modes");
+    let flags = GcpFlags {
+        project: Some("my-proj".to_string()),
+        image_digest: Some("sha256:deadbeef".to_string()),
+        allow_broad_binding: true,
+        ..Default::default()
+    };
+    let config = GcpConfig::resolve(&flags, &dir).unwrap();
+    let msg = build_setup_kms_args(&config).unwrap_err().to_string();
+    assert!(msg.contains("not both"), "unexpected error: {}", msg);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---- dry-run preflight behavior test ----
 
 #[test]
