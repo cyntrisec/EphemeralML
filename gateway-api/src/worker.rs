@@ -1414,6 +1414,16 @@ mod tests {
         limit: Duration,
         scripts: Vec<WorkerScript>,
     ) -> std::io::Result<(SecureChannelTransport, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        start_scripted_worker_on(listener, limit, scripts)
+    }
+
+    /// The same on a listener that the test has made itself.
+    fn start_scripted_worker_on(
+        listener: tokio::net::TcpListener,
+        limit: Duration,
+        scripts: Vec<WorkerScript>,
+    ) -> std::io::Result<(SecureChannelTransport, tokio::task::JoinHandle<()>)> {
         struct WithUserData(Vec<u8>);
 
         #[async_trait]
@@ -1433,7 +1443,6 @@ mod tests {
             }
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let user_data = ephemeral_ml_common::WorkerAttestationUserData::new(
             [0xAB; 32],
@@ -1541,19 +1550,40 @@ mod tests {
         server_task.abort();
     }
 
-    /// How many bytes two connected local sockets can hold between them while
-    /// nobody reads: at most the largest send buffer plus the largest receive
-    /// buffer that the kernel gives a TCP socket.
-    fn local_socket_buffers() -> Option<usize> {
-        let largest = |name: &str| -> Option<usize> {
-            std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"))
-                .ok()?
-                .split_whitespace()
-                .nth(2)?
-                .parse()
-                .ok()
-        };
-        Some(largest("tcp_wmem")? + largest("tcp_rmem")?)
+    /// The largest send buffer that the kernel gives a TCP socket by itself.
+    fn largest_send_buffer() -> Option<usize> {
+        std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem")
+            .ok()?
+            .split_whitespace()
+            .nth(2)?
+            .parse()
+            .ok()
+    }
+
+    /// A local listener whose connections have a small receive buffer of a
+    /// fixed size, and that size.
+    ///
+    /// Left to itself the kernel lets the receive buffer of a connection grow
+    /// to the largest size in `tcp_rmem`. That is 6 MiB on older kernels and
+    /// 32 MiB on recent ones: more than one request may have, so a request
+    /// could not fill it. A size that is set on the listener is kept by the
+    /// connections it accepts, and it does not grow.
+    fn listener_with_small_receive_buffer() -> std::io::Result<(tokio::net::TcpListener, usize)> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(64 * 1024)?;
+        socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let size = socket.recv_buffer_size()? as usize;
+        Ok((socket.listen(8)?, size))
+    }
+
+    /// Ends a test that cannot be done on this system. On Linux under CI that
+    /// is a failure: there the test has to run, and returning quietly would
+    /// read as a pass.
+    fn cannot_be_tested_here(name: &str, why: &str) {
+        if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+            panic!("{name} cannot be done on this system, and under CI it has to run: {why}");
+        }
+        eprintln!("skipping {name}: {why}");
     }
 
     /// A worker that completes the handshake and then reads nothing. The
@@ -1562,14 +1592,24 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_the_worker_does_not_take_ends_at_the_time_limit() {
         const NAME: &str = "a_request_that_the_worker_does_not_take_ends_at_the_time_limit";
-        // The request as it is sent: what the buffers can hold and 2 MiB more.
-        let Some(buffers) = local_socket_buffers() else {
-            eprintln!("skipping {NAME}: the sizes of the socket buffers are not known here");
+        // While nobody reads, the two sockets of the connection hold at most
+        // the gateway's send buffer and the worker's receive buffer. The
+        // request as it is sent is that and 2 MiB more.
+        let Some(send_buffer) = largest_send_buffer() else {
+            cannot_be_tested_here(NAME, "the size of the send buffer is not known");
             return;
         };
-        let request_len = buffers + 2 * 1024 * 1024;
+        let Some((listener, receive_buffer)) =
+            worker_or_skip(NAME, listener_with_small_receive_buffer())
+        else {
+            return;
+        };
+        let request_len = send_buffer + receive_buffer + 2 * 1024 * 1024;
         if request_len > 30 * 1024 * 1024 {
-            eprintln!("skipping {NAME}: one request cannot fill socket buffers of {buffers} bytes");
+            cannot_be_tested_here(
+                NAME,
+                &format!("one request cannot fill a send buffer of {send_buffer} bytes"),
+            );
             return;
         }
         let limit = Duration::from_millis(500);
@@ -1582,7 +1622,7 @@ mod tests {
             })
         });
         let Some((transport, server_task)) =
-            worker_or_skip(NAME, start_scripted_worker(limit, vec![deaf]).await)
+            worker_or_skip(NAME, start_scripted_worker_on(listener, limit, vec![deaf]))
         else {
             return;
         };
