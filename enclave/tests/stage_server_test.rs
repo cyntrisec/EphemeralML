@@ -6,8 +6,9 @@
 //! health checks must not wear it out in either phase.
 //!
 //! The data port is open to the same visitors. The stage takes one connection
-//! from it, the upstream stage's or the orchestrator's, and must not take a
-//! visitor that came and went for it.
+//! from it, the upstream stage's or the orchestrator's. It must not take a
+//! visitor that came and went for it, and a visitor that stays must not end
+//! it.
 
 #![cfg(feature = "mock")]
 
@@ -310,4 +311,29 @@ async fn visitors_on_the_data_port_do_not_end_a_stage_server() {
     send_a_tensor(&mut orchestrator).await;
 
     stage.shut_down(orchestrator).await;
+}
+
+/// Peers that are not the upstream stage send something to the data port and
+/// stay connected. They are ahead of the orchestrator in the line. The stage
+/// turns them away and takes the orchestrator's connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_that_stay_on_the_data_port_do_not_end_a_stage_server() {
+    let stage = Stage::start().await;
+
+    let mut stayers = Vec::new();
+    for _ in 0..3 {
+        let mut stayer = TcpStream::connect(stage.data_in).await.unwrap();
+        stayer
+            .write_all(b"GET /health HTTP/1.1\r\nHost: stage\r\n\r\n")
+            .await
+            .unwrap();
+        stayers.push(stayer);
+    }
+
+    let mut orchestrator = stage.orchestrator().await;
+    stage.establish_data_channels(&mut orchestrator).await;
+    send_a_tensor(&mut orchestrator).await;
+
+    stage.shut_down(orchestrator).await;
+    drop(stayers);
 }
