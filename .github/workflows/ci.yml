@@ -244,6 +244,14 @@ jobs:
         run: |
           shellcheck scripts/aws/test_worker_template.sh
           bash scripts/aws/test_worker_template.sh
+      - name: GCP key setup and end-to-end script regression test
+        run: |
+          # The end-to-end scripts run package_model.sh, which needs this package.
+          python3 -c 'import cryptography' 2>/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y python3-cryptography
+          }
+          python3 scripts/test_gcp_setup_kms.py
 
   release-gate:
     name: Release Gate (GCP)

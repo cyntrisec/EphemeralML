@@ -153,11 +153,21 @@ Creates or updates:
   them off by default; without them decrypt calls are not recorded anywhere. Set
   `EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true` if audit logging is managed centrally.
 
-The script ends with a check of the resulting state (provider condition, decrypt
-bindings, audit logs) and exits non-zero if it does not match. Other principals that
-hold the role `roles/cloudkms.cryptoKeyDecrypter` on this key are reported as
-warnings. The check does not see other roles that allow decryption, nor grants made
-on the key ring or the project; review those in the project's IAM policy.
+The script ends with a check of the resulting state and exits non-zero if it does not
+match. It reads the provider back and compares the condition, the issuer, the attribute
+mapping and the whole list of allowed audiences with what it set; a provider that
+accepts a second audience fails the check. It also checks the decrypt bindings and the
+audit logs. Other principals that hold the role `roles/cloudkms.cryptoKeyDecrypter` on
+this key are reported as warnings. The check does not see other roles that allow
+decryption, nor grants made on the key ring or the project; review those in the
+project's IAM policy.
+
+**Replacing the image.** Running this step with the digest of a new image adds that
+image. The image set up before keeps its permission, so that both can run during a
+change-over, and nothing takes it away by itself. The closing check lists every other
+image that still holds the permission as a warning, each with the `gcloud kms keys
+remove-iam-policy-binding` command that removes it. Run that command for an image that
+should no longer get the key.
 
 **Upgrading an existing setup.** Re-running the script applies the condition to the
 existing provider and, when a digest is given, removes the pool-wide decrypt binding

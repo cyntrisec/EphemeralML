@@ -47,6 +47,12 @@ WIP_AUDIENCE = (
     "/locations/global/workloadIdentityPools/ephemeralml-pool/providers/ephemeralml-tdx"
 )
 BUCKET = f"ephemeralml-models-{PROJECT}"
+ISSUER = "https://confidentialcomputing.googleapis.com"
+EXPECTED_MAPPING = {
+    "google.subject": "assertion.sub",
+    "attribute.image_digest": "assertion.submods.container.image_digest",
+    "attribute.gpu_cc_mode": "assertion.submods.nvidia_gpu.cc_mode",
+}
 EXPECTED_CONDITION = (
     "assertion.swname == 'CONFIDENTIAL_SPACE' && "
     "'STABLE' in assertion.submods.confidential_space.support_attributes && "
@@ -140,7 +146,30 @@ FAKE_GCLOUD = textwrap.dedent(
         if op == "describe":
             if prov is None:
                 sys.exit(1)
-            if "attributeCondition" in fmt:
+            if fmt == "json" and state.get("provider_describe_json_fails"):
+                print("ERROR: backend unavailable", file=sys.stderr); sys.exit(1)
+            if fmt == "json":
+                # The shape that the service returned on 2026-12-28; a field
+                # that has no value is left out.
+                out = {
+                    "name": "projects/" + state["project_number"] + "/locations/global"
+                            "/workloadIdentityPools/" + flag("--workload-identity-pool")
+                            + "/providers/" + words[4],
+                    "state": prov["state"],
+                }
+                if prov.get("condition"):
+                    out["attributeCondition"] = prov["condition"]
+                if prov.get("mapping"):
+                    out["attributeMapping"] = dict(i.split("=", 1) for i in prov["mapping"].split(","))
+                oidc = {}
+                if prov.get("audiences"):
+                    oidc["allowedAudiences"] = prov["audiences"].split(",")
+                if prov.get("issuer"):
+                    oidc["issuerUri"] = prov["issuer"]
+                if oidc:
+                    out["oidc"] = oidc
+                print(json.dumps(out))
+            elif "attributeCondition" in fmt:
                 print(prov.get("condition") or "")
             else:
                 print(prov["state"])
@@ -155,6 +184,8 @@ FAKE_GCLOUD = textwrap.dedent(
                 "audiences": flag("--allowed-audiences"),
                 "issuer": flag("--issuer-uri"),
             }
+            # A service that reports success and keeps something else.
+            state["provider"].update(state.get("provider_keeps") or {})
             save(); sys.exit(0)
         if op == "undelete":
             prov["state"] = "ACTIVE"; save(); sys.exit(0)
@@ -274,6 +305,11 @@ class SetupKmsTest(unittest.TestCase):
 
     def assert_hardened(self, state):
         self.assertEqual(state["provider"]["condition"], EXPECTED_CONDITION)
+        self.assertEqual(state["provider"]["issuer"], ISSUER)
+        self.assertEqual(state["provider"]["audiences"], WIP_AUDIENCE)
+        self.assertEqual(
+            dict(i.split("=", 1) for i in state["provider"]["mapping"].split(",")), EXPECTED_MAPPING
+        )
         self.assertIn([DECRYPT_ROLE, IMAGE_MEMBER], state["keys"][DEFAULT_KEY])
         self.assertNotIn([DECRYPT_ROLE, POOL_WIDE], state["keys"][DEFAULT_KEY])
         configs = state["project_policy"]["auditConfigs"]
@@ -288,6 +324,14 @@ class SetupKmsTest(unittest.TestCase):
         self.assert_hardened(state)
         self.assertEqual(state["keys"], {DEFAULT_KEY: [[DECRYPT_ROLE, IMAGE_MEMBER]]})
         self.assertIn("OK    no pool-wide decrypt binding", proc.stdout)
+        for line in (
+            "OK    provider accepts only the production Confidential Space image without debug, "
+            f"on an Intel TDX machine, in {PROJECT}",
+            f"OK    provider trusts tokens of {ISSUER} only",
+            "OK    provider accepts the pool audience and no other",
+            "OK    provider maps the subject, the image digest and the GPU mode from the expected claims",
+        ):
+            self.assertIn(line, proc.stdout)
 
     def test_migrates_the_state_found_on_2026_12_03(self):
         proc, state = self.run_script(state_as_found_on_2026_12_03(), DIGEST)
@@ -324,6 +368,76 @@ class SetupKmsTest(unittest.TestCase):
         proc, _ = self.run_script(state, DIGEST)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FAIL  provider condition is ''", proc.stdout)
+
+    def provider_keeps(self, **fields):
+        state = fresh_state()
+        state["provider_keeps"] = fields
+        proc, after = self.run_script(state, DIGEST)
+        return proc, after
+
+    def test_final_check_fails_when_another_audience_is_accepted_too(self):
+        # The condition is right, so the check of the condition alone passed here.
+        transport = "ephemeralml-transport:" + WIP_AUDIENCE
+        proc, state = self.provider_keeps(audiences=WIP_AUDIENCE + "," + transport)
+        self.assertEqual(state["provider"]["condition"], EXPECTED_CONDITION)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  provider allowed audiences are", proc.stdout)
+        self.assertIn(transport, proc.stdout)
+        self.assertIn("OK    provider accepts only the production Confidential Space image", proc.stdout)
+        self.assertNotIn("=== Setup Complete ===", proc.stdout)
+
+    def test_final_check_fails_when_the_audience_is_another_one(self):
+        proc, _ = self.provider_keeps(audiences="https://sts.googleapis.com")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn('FAIL  provider allowed audiences are ["https://sts.googleapis.com"]', proc.stdout)
+
+    def test_final_check_fails_when_no_audience_is_listed(self):
+        proc, _ = self.provider_keeps(audiences=None)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  provider allowed audiences are []", proc.stdout)
+
+    def test_final_check_fails_when_the_issuer_is_another_one(self):
+        proc, _ = self.provider_keeps(issuer="https://issuer.example.invalid")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  provider issuer is 'https://issuer.example.invalid'", proc.stdout)
+
+    def test_final_check_fails_when_the_digest_comes_from_another_claim(self):
+        mapping = "google.subject=assertion.sub,attribute.image_digest=assertion.submods.container.image_id"
+        proc, _ = self.provider_keeps(mapping=mapping)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("FAIL  provider attribute mapping is", proc.stdout)
+
+    def test_final_check_fails_when_the_provider_cannot_be_read(self):
+        state = fresh_state()
+        state["provider_describe_json_fails"] = True
+        proc, _ = self.run_script(state, DIGEST)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("=== Setup Complete ===", proc.stdout)
+
+    def test_an_earlier_image_keeps_its_permission_and_can_be_taken_off(self):
+        other = "sha256:" + "cd" * 32
+        other_member = f"{POOL_PRINCIPALS}/attribute.image_digest/{other}"
+        _, first = self.run_script(fresh_state(), other)
+        proc, state = self.run_script(first, DIGEST)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            state["keys"][DEFAULT_KEY], [[DECRYPT_ROLE, other_member], [DECRYPT_ROLE, IMAGE_MEMBER]]
+        )
+        self.assertIn(f"WARN  decrypt also granted to another container image: {other}", proc.stdout)
+
+        # The command that the script prints for it does what it says.
+        printed = [l for l in proc.stdout.splitlines() if "to take it away: gcloud " in l]
+        self.assertEqual(len(printed), 1, proc.stdout)
+        command = printed[0].split("to take it away: ", 1)[1]
+        env = {
+            "PATH": f"{self.bindir}:{os.environ['PATH']}",
+            "FAKE_GCLOUD_STATE": str(self.state_file),
+            "FAKE_GCLOUD_LOG": str(self.log_file),
+        }
+        done = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        after = json.loads(self.state_file.read_text())
+        self.assertEqual(after["keys"][DEFAULT_KEY], [[DECRYPT_ROLE, IMAGE_MEMBER]])
 
     def test_audit_logs_already_enabled_are_left_alone(self):
         state = fresh_state()
