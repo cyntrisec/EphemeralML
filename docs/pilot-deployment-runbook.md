@@ -291,6 +291,9 @@ design it does **not** remove what holds your evidence:
 
 - the evidence bucket (`EvidenceBucketName`) with every stored policy and
   receipt bundle, in all object versions;
+- the access policy of that bucket: it refuses requests without TLS and uploads
+  that are not encrypted with the evidence key, and it is what lets the
+  principal named in `EvidenceReaderPrincipalArn` list and read the bundles;
 - the evidence key and the model key in KMS;
 - the three log groups (empty in this release).
 
@@ -329,6 +332,10 @@ decrypt through S3 with the evidence key: the role named in
 `EvidenceReaderPrincipalArn`, or an identity of the account whose IAM policy
 allows `s3:GetObject` on the bucket and `kms:Decrypt` on the evidence key (the
 key policy delegates to the account's IAM policies).
+
+After the stack is deleted nothing manages the bucket policy and the key policy
+any more. To let another principal read the evidence later, add it to both by
+hand.
 
 ### Removing a test installation completely
 

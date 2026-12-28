@@ -298,8 +298,18 @@ Resources:
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
 
+  # Kept together with the bucket. Without this the policy is deleted with the
+  # stack while the bucket stays: the reader named in EvidenceReaderPrincipalArn
+  # loses the access these statements give, and the three Deny rules are gone.
   EvidenceBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      # CloudFormation does not treat a changed DeletionPolicy alone as an
+      # update. This entry lets an existing stack take the two lines above over
+      # when it is updated to this template.
+      KeptWithEvidenceBucket: 'true'
     Properties:
       Bucket: !Ref EvidenceBucket
       PolicyDocument:
