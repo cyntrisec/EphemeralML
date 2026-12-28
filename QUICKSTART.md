@@ -40,6 +40,8 @@ This builds everything in mock mode, loads MiniLM-L6-v2 (22.7M params), runs inf
 
 ## Advanced: GCP GPU Deployment
 
+Run this inside a clone of the repository. The `ephemeralml gcp` commands run the project's scripts, and some of those build the container image and the tools from the sources. The programs of a release archive alone are not enough for them: outside a clone they stop and say so.
+
 ```bash
 # Via CLI (recommended):
 ephemeralml gcp e2e --project your-project

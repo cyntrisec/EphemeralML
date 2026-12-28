@@ -50,7 +50,12 @@ enum Commands {
     Infer(InferArgs),
     /// Verify a pipeline proof bundle (chained stage receipts)
     VerifyPipeline(VerifyPipelineArgs),
-    /// GCP deployment and management commands
+    /// GCP deployment and management commands (need a clone of the repository)
+    ///
+    /// These commands run the project's scripts, and some of those build the
+    /// container image and the tools from the sources. Run them inside a clone
+    /// of the repository. The programs of a release archive alone are not
+    /// enough for them.
     Gcp(GcpArgs),
 }
 

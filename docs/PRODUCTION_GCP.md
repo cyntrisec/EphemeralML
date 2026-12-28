@@ -11,6 +11,10 @@ on GCP Confidential Space with KMS-gated model decryption and verifiable receipt
 - Rust toolchain (`rustup`, stable channel)
 - `python3` with `cryptography` package (`pip3 install cryptography`)
 - `jq` installed
+- A clone of this repository. The `ephemeralml gcp` commands run the project's
+  scripts, and some of those build the container image and the tools from the
+  sources. The programs of a release archive alone are not enough for them:
+  outside a clone they stop and say so.
 
 ## Architecture
 
