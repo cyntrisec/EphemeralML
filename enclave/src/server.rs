@@ -737,6 +737,11 @@ fn handle_direct_request<A: crate::AttestationProvider>(
 /// or load-balancer probes) are tolerated, however many there are. Once a real
 /// orchestrator connection completes the handshake, proceeds to the data phase.
 /// The control port goes on answering health checks until the stage ends.
+///
+/// The data_in port has a waiting line of its own from the start. Connections
+/// that come and go there before the data phase, and after it has begun, do
+/// not reach the stage: it takes the first one that has sent something and is
+/// still connected.
 pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     executor: E,
     config: StageConfig,
@@ -762,6 +767,12 @@ pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     // transport/IO errors move on to the next connection; protocol/stage
     // errors propagate immediately.
     let mut orchestrators = ClientQueue::new(ctrl_listener);
+    // Nobody takes connections from the data port until the data phase, and
+    // the port is as open to health checks and probes as the control port.
+    // Without a line of its own, the first of them that came and went in the
+    // meantime would be taken for the upstream stage, and the stage would end
+    // on its failed handshake.
+    let mut upstreams = ClientQueue::new(din_listener);
     let control_result = loop {
         let (ctrl_stream, ctrl_peer) = orchestrators.next().await.map_err(PipelineError::Io)?;
         match runtime
@@ -776,11 +787,11 @@ pub async fn run_stage_tcp<E: StageExecutor + 'static>(
         }
     };
 
-    // Data phase: accept data_in and connect data_out concurrently.
+    // Data phase: take the upstream connection and connect data_out
+    // concurrently. The line has already set TCP_NODELAY on the connection.
     let (din_stream, dout_stream) = tokio::try_join!(
         async {
-            let (stream, _peer) = din_listener.accept().await.map_err(PipelineError::Io)?;
-            stream.set_nodelay(true).ok();
+            let (stream, _peer) = upstreams.next().await.map_err(PipelineError::Io)?;
             Ok(stream)
         },
         confidential_ml_pipeline::tcp::connect_tcp_retry(data_out_addr, &retry_policy),
