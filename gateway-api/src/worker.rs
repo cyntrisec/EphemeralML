@@ -555,7 +555,14 @@ impl SecureChannelTransport {
             .map_err(|e| WorkerChannelError::invalid_input(format!("serialize: {e}")))?;
         let req_bytes = Bytes::from(req_bytes);
 
-        match self.send_worker_request_once(req_bytes.clone()).await {
+        // The time limit is for the request, not for each attempt. It starts
+        // when the request first has its turn on the connection, and a retry
+        // gets what is left of it.
+        let mut deadline = None;
+        match self
+            .send_worker_request_once(req_bytes.clone(), &mut deadline)
+            .await
+        {
             Ok(output) => Ok(output),
             Err(err) if should_retry_secure_worker_request(&err) => {
                 tracing::warn!(
@@ -563,7 +570,8 @@ impl SecureChannelTransport {
                     backend = %self.backend_addr,
                     "secure worker channel failed; reconnecting and retrying request once"
                 );
-                self.send_worker_request_once(req_bytes).await
+                self.send_worker_request_once(req_bytes, &mut deadline)
+                    .await
             }
             Err(err) => Err(err),
         }
@@ -589,9 +597,12 @@ impl SecureChannelTransport {
         }
     }
 
+    /// One attempt at a request. `deadline` is the time by which the request
+    /// has to be answered; the first attempt that gets its turn sets it.
     async fn send_worker_request_once(
         &self,
         req_bytes: Bytes,
+        deadline: &mut Option<tokio::time::Instant>,
     ) -> Result<InferenceHandlerOutput, WorkerChannelError> {
         // Until `answered` is set, leaving this function by any route closes
         // the connection: an error, a timeout, or this future being dropped
@@ -604,28 +615,44 @@ impl SecureChannelTransport {
             )
         })?;
 
-        channel
-            .send(req_bytes)
-            .await
-            .map_err(|err| WorkerChannelError::transport_unreachable(&self.backend_addr, err))?;
+        let timed_out = || WorkerChannelError::timeout("worker inference timed out".to_string());
+        let deadline =
+            *deadline.get_or_insert_with(|| tokio::time::Instant::now() + self.request_timeout);
+        if tokio::time::Instant::now() >= deadline {
+            // A retry with no time left: do not hand the worker a request
+            // whose answer nobody will read.
+            return Err(timed_out());
+        }
 
-        let response_bytes = loop {
-            let msg = tokio::time::timeout(self.request_timeout, channel.recv())
+        // One limit for the whole exchange: sending the request and waiting
+        // for its answer. A worker that does not take the request, and one
+        // that keeps sending heartbeats without an answer, both run into it;
+        // neither a partial write nor a heartbeat starts it again.
+        let backend_addr = &self.backend_addr;
+        let answer = async {
+            channel
+                .send(req_bytes)
                 .await
-                .map_err(|_| WorkerChannelError::timeout("worker inference timed out".to_string()))?
-                .map_err(|err| {
-                    WorkerChannelError::transport_unreachable(&self.backend_addr, err)
-                })?;
-            match msg {
-                Message::Heartbeat => continue,
-                Message::Data(bytes) => break bytes,
-                other => {
-                    return Err(WorkerChannelError::protocol(format!(
-                        "unexpected worker message: {other:?}"
-                    )));
+                .map_err(|err| WorkerChannelError::transport_unreachable(backend_addr, err))?;
+            loop {
+                let msg = channel
+                    .recv()
+                    .await
+                    .map_err(|err| WorkerChannelError::transport_unreachable(backend_addr, err))?;
+                match msg {
+                    Message::Heartbeat => continue,
+                    Message::Data(bytes) => return Ok(bytes),
+                    other => {
+                        return Err(WorkerChannelError::protocol(format!(
+                            "unexpected worker message: {other:?}"
+                        )));
+                    }
                 }
             }
         };
+        let response_bytes = tokio::time::timeout_at(deadline, answer)
+            .await
+            .map_err(|_| timed_out())??;
 
         let response: WorkerResponse = serde_json::from_slice(&response_bytes)
             .map_err(|e| WorkerChannelError::protocol(format!("decode WorkerResponse: {e}")))?;
@@ -1372,6 +1399,255 @@ mod tests {
             .expect("session should remain usable after worker inference error");
         assert_eq!(output.output_tensor, vec![9.0, 8.0]);
 
+        server_task.abort();
+    }
+
+    /// What a stand-in worker does with the connection once the secure
+    /// session is up.
+    type WorkerScript =
+        Box<dyn FnOnce(SecureChannel<TcpStream>) -> futures::future::BoxFuture<'static, ()> + Send>;
+
+    /// A stand-in worker that takes connections one after the other and gives
+    /// each one to the next script. The gateway's time limit for a request is
+    /// `limit`.
+    async fn start_scripted_worker(
+        limit: Duration,
+        scripts: Vec<WorkerScript>,
+    ) -> std::io::Result<(SecureChannelTransport, tokio::task::JoinHandle<()>)> {
+        struct WithUserData(Vec<u8>);
+
+        #[async_trait]
+        impl confidential_ml_transport::AttestationProvider for WithUserData {
+            async fn attest(
+                &self,
+                _user_data: Option<&[u8]>,
+                nonce: Option<&[u8]>,
+                public_key: Option<&[u8]>,
+            ) -> Result<
+                confidential_ml_transport::AttestationDocument,
+                confidential_ml_transport::error::AttestError,
+            > {
+                confidential_ml_transport::MockProvider::new()
+                    .attest(Some(&self.0), nonce, public_key)
+                    .await
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let user_data = ephemeral_ml_common::WorkerAttestationUserData::new(
+            [0xAB; 32],
+            "stage-0".to_string(),
+            [0xCD; 32],
+        )
+        .to_cbor()
+        .expect("worker identity should encode");
+
+        let server_task = tokio::spawn(async move {
+            let provider = WithUserData(user_data);
+            for script in scripts {
+                let (stream, _) = listener.accept().await.expect("accept worker client");
+                let channel = SecureChannel::accept_with_attestation(
+                    stream,
+                    &provider,
+                    &confidential_ml_transport::MockVerifier::new(),
+                    SessionConfig::development(),
+                )
+                .await
+                .expect("worker side of the handshake");
+                script(channel).await;
+            }
+        });
+
+        let transport = SecureChannelTransport::new(
+            addr.to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            limit,
+            Ok(ExpectedMeasurements::new(BTreeMap::new())),
+        );
+        Ok((transport, server_task))
+    }
+
+    /// Reads one request and answers it the way a worker does.
+    async fn answer_one_request(channel: &mut SecureChannel<TcpStream>) {
+        match channel.recv().await.expect("a request") {
+            Message::Data(_) => {}
+            other => panic!("expected a request, got {other:?}"),
+        }
+        let response = WorkerResponse::Ok(Box::new(mock_worker_output("stage-0")));
+        channel
+            .send(Bytes::from(serde_json::to_vec(&response).unwrap()))
+            .await
+            .expect("send the answer");
+    }
+
+    /// Skips a test where the sandbox does not allow a local listener.
+    fn worker_or_skip<T>(name: &str, started: std::io::Result<T>) -> Option<T> {
+        match started {
+            Ok(pair) => Some(pair),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping {name}: loopback bind not permitted: {err}");
+                None
+            }
+            Err(err) => panic!("loopback worker should start: {err}"),
+        }
+    }
+
+    /// A worker that takes the request and then sends a heartbeat every 50 ms
+    /// for two seconds without answering. Each heartbeat arrives well within
+    /// the time limit of the request; the answer does not.
+    #[tokio::test]
+    async fn heartbeats_do_not_extend_the_time_limit_of_a_request() {
+        let limit = Duration::from_millis(300);
+        let heartbeats: WorkerScript = Box::new(|mut channel| {
+            Box::pin(async move {
+                let _ = channel.recv().await;
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if channel.heartbeat().await.is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+        let next: WorkerScript =
+            Box::new(|mut channel| Box::pin(async move { answer_one_request(&mut channel).await }));
+        let Some((transport, server_task)) = worker_or_skip(
+            "heartbeats_do_not_extend_the_time_limit_of_a_request",
+            start_scripted_worker(limit, vec![heartbeats, next]).await,
+        ) else {
+            return;
+        };
+
+        let begun = std::time::Instant::now();
+        let err = transport
+            .inference(sample_inference_input())
+            .await
+            .expect_err("the worker never answers");
+        let took = begun.elapsed();
+        assert_eq!(err.kind, WorkerErrorKind::Timeout, "{err}");
+        assert!(took >= limit, "ended after {took:?}");
+        assert!(took < Duration::from_millis(1200), "ended after {took:?}");
+
+        // The connection of the abandoned request is gone; the next request
+        // gets a new one and its own answer.
+        let output = transport
+            .inference(sample_inference_input())
+            .await
+            .expect("the next request should be answered on a new connection");
+        assert_eq!(output.output_tensor, vec![9.0, 8.0]);
+
+        server_task.abort();
+    }
+
+    /// How many bytes two connected local sockets can hold between them while
+    /// nobody reads: at most the largest send buffer plus the largest receive
+    /// buffer that the kernel gives a TCP socket.
+    fn local_socket_buffers() -> Option<usize> {
+        let largest = |name: &str| -> Option<usize> {
+            std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"))
+                .ok()?
+                .split_whitespace()
+                .nth(2)?
+                .parse()
+                .ok()
+        };
+        Some(largest("tcp_wmem")? + largest("tcp_rmem")?)
+    }
+
+    /// A worker that completes the handshake and then reads nothing. The
+    /// request is too large for the socket buffers, so sending it cannot
+    /// finish; the time limit of the request has to end that as well.
+    #[tokio::test]
+    async fn a_request_that_the_worker_does_not_take_ends_at_the_time_limit() {
+        const NAME: &str = "a_request_that_the_worker_does_not_take_ends_at_the_time_limit";
+        // The request as it is sent: what the buffers can hold and 2 MiB more.
+        let Some(buffers) = local_socket_buffers() else {
+            eprintln!("skipping {NAME}: the sizes of the socket buffers are not known here");
+            return;
+        };
+        let request_len = buffers + 2 * 1024 * 1024;
+        if request_len > 30 * 1024 * 1024 {
+            eprintln!("skipping {NAME}: one request cannot fill socket buffers of {buffers} bytes");
+            return;
+        }
+        let limit = Duration::from_millis(500);
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let deaf: WorkerScript = Box::new(move |channel| {
+            Box::pin(async move {
+                // Keeps the connection open without reading from it.
+                let _ = hold_rx.await;
+                drop(channel);
+            })
+        });
+        let Some((transport, server_task)) =
+            worker_or_skip(NAME, start_scripted_worker(limit, vec![deaf]).await)
+        else {
+            return;
+        };
+        transport.establish().await.expect("handshake");
+
+        // In the JSON of a request every byte of `input_data` takes two
+        // characters: a digit and a comma.
+        let mut large = sample_inference_input();
+        large.input_data = vec![7u8; request_len / 2];
+        let begun = std::time::Instant::now();
+        // The test's own limit: without one in the gateway this never ends.
+        let result = tokio::time::timeout(Duration::from_secs(20), transport.inference(large))
+            .await
+            .expect("the gateway should end the request by itself");
+        let took = begun.elapsed();
+        let err = result.expect_err("the worker never takes the request");
+        assert_eq!(err.kind, WorkerErrorKind::Timeout, "{err}");
+        assert!(took >= limit, "ended after {took:?}");
+
+        drop(hold_tx);
+        server_task.abort();
+    }
+
+    /// The time limit is for the request, also when its connection fails and
+    /// the request is sent again: the second attempt gets what is left.
+    #[tokio::test]
+    async fn a_retried_request_keeps_the_time_limit_of_the_first_attempt() {
+        let limit = Duration::from_millis(600);
+        // The first connection takes the request, waits and then breaks.
+        let breaks: WorkerScript = Box::new(|mut channel| {
+            Box::pin(async move {
+                let _ = channel.recv().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                drop(channel);
+            })
+        });
+        // The second one takes the request again and never answers.
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let silent: WorkerScript = Box::new(move |mut channel| {
+            Box::pin(async move {
+                let _ = channel.recv().await;
+                let _ = hold_rx.await;
+                drop(channel);
+            })
+        });
+        let Some((transport, server_task)) = worker_or_skip(
+            "a_retried_request_keeps_the_time_limit_of_the_first_attempt",
+            start_scripted_worker(limit, vec![breaks, silent]).await,
+        ) else {
+            return;
+        };
+
+        let begun = std::time::Instant::now();
+        let err = transport
+            .inference(sample_inference_input())
+            .await
+            .expect_err("neither connection answers");
+        let took = begun.elapsed();
+        assert_eq!(err.kind, WorkerErrorKind::Timeout, "{err}");
+        assert!(took >= limit, "ended after {took:?}");
+        // Two full limits would be 1000 ms or more: 400 ms until the first
+        // connection breaks, then 600 ms for the second attempt.
+        assert!(took < Duration::from_millis(950), "ended after {took:?}");
+
+        drop(hold_tx);
         server_task.abort();
     }
 
