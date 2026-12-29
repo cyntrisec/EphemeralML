@@ -142,7 +142,7 @@ jobs:
           bash scripts/check_release_archive.sh "ephemeralml-${TAG}-${{ matrix.name }}.tar.gz"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.name }}
           path: ephemeralml-*.tar.gz
