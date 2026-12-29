@@ -75,8 +75,8 @@ openssl = "0.10"
 x509-parser = "0.18"
 
 # Confidential ML transport
-confidential-ml-transport = { version = "0.7.0", default-features = false }
-confidential-ml-pipeline = { version = "0.6.0", default-features = false }
+confidential-ml-transport = { version = "0.7.1", default-features = false }
+confidential-ml-pipeline = { version = "0.6.1", default-features = false }
 bytes = "1.5"
 async-trait = "0.1"
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
 ### Security
 - **Google: test runs get a model key of their own, and the quickstart pins the image**: the end-to-end scripts (`ephemeralml gcp e2e`, which is `scripts/gcp/mvp_gpu_e2e.sh`, and `scripts/gcp/e2e_kms_test.sh`) build their image during the run, so they open their key to every container image that passes the provider condition. They did that on `ephemeralml/model-dek`, the key a production setup pins to one image digest, and nothing took it back afterwards. They now use a key of their own, `model-dek-e2e`, and a model path of their own, `models/e2e-minilm`. The production example in `QUICKSTART.md` set the key up with `--allow-broad-binding`; it now builds the image first and passes its digest. `ephemeralml gcp setup-kms` refuses `--image-digest` together with `--allow-broad-binding` (it took the broad binding and dropped the digest without a word), and `setup_kms.sh` refuses an argument it does not know. The other conditions of the provider (this project, the production Confidential Space image, no debug, Intel TDX) applied throughout. **If either script has run in a project that also holds a production model**, run `ephemeralml gcp setup-kms --image-digest <digest>` there again: it removes the pool-wide permission, and its closing check lists who may still decrypt.
 - **Google: the closing check of the key setup reads the whole provider back**: `setup_kms.sh` writes the issuer, the allowed audience, the attribute mapping and the attribute condition to the workload identity provider, and its closing check compared the condition alone. A provider with a second audience, another issuer or another mapping passed. The check now compares all four, the audiences as a whole list, and stops if the provider cannot be read. An image digest set up earlier keeps its decrypt permission when the script runs with a new one, so that two versions can run side by side; for each such image the closing check now prints the command that takes the permission away, and `docs/PRODUCTION_GCP.md` has a paragraph on replacing the image. CI runs the tests of this script now.
@@ -15,6 +17,7 @@
 
 ### Changed
 - **AWS worker release `v1.7`**: the runbook, the README and the start script name `v1.7`, and the script pins the measurements of its enclave image. The script is now called `scripts/aws/start_customer_proxy_v17.sh`. The runbook says how to move from an earlier release.
+- **Libraries**: `confidential-ml-transport` 0.7.1 and `confidential-ml-pipeline` 0.6.1 replace 0.7.0 and 0.6.0. The transport now gives the memory of a large message back as soon as it is sent (0.7.0 kept it until the next send), and its request for the Azure certificates has one time limit and a size limit. In the pipeline, a time limit that passes between the reports of two stages no longer leaves the orchestrator refusing every later request.
 
 ## [0.3.0] - 2026-12-27
 

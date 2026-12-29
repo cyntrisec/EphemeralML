@@ -96,7 +96,7 @@ Note: `unavailable` is not possible in single-backend mode.
 {
   "status": "ok | reconnecting | degraded | unavailable",
   "backend_connected": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "reconnect_enabled": true,
   "embedding_backend_configured": true,
   "embedding_backend_connected": false
