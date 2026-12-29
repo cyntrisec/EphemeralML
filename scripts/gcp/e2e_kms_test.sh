@@ -124,8 +124,11 @@ if [[ -z "${EXPECTED_MODEL_HASH}" ]]; then
 fi
 
 # Extract public key for manifest verification.
-# Match "EPHEMERALML_MODEL_SIGNING_PUBKEY <64 hex chars>" pattern.
-MODEL_SIGNING_PUBKEY="$(grep -oP 'EPHEMERALML_MODEL_SIGNING_PUBKEY\s+\K[0-9a-fA-F]{64}' "${EVIDENCE_DIR}/package_model_log.txt" | tail -1 || true)"
+# package_model.sh prints it as "EPHEMERALML_MODEL_SIGNING_PUBKEY <64 hex chars>" only when a
+# signing key existed before the run, and as "Public key (EPHEMERALML_MODEL_SIGNING_PUBKEY):
+# <64 hex chars>" when it signs the manifest, also with a key it has just made. Both are
+# read, as in mvp_gpu_e2e.sh.
+MODEL_SIGNING_PUBKEY="$(grep -oP 'EPHEMERALML_MODEL_SIGNING_PUBKEY[^0-9a-fA-F]*\K[0-9a-fA-F]{64}' "${EVIDENCE_DIR}/package_model_log.txt" | tail -1 || true)"
 if [[ -n "${MODEL_SIGNING_PUBKEY}" ]]; then
     echo "  Signing pubkey: ${MODEL_SIGNING_PUBKEY}"
     export EPHEMERALML_MODEL_SIGNING_PUBKEY="${MODEL_SIGNING_PUBKEY}"

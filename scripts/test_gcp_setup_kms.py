@@ -620,6 +620,12 @@ class EndToEndScriptsTest(unittest.TestCase):
         self.assertIn("=== Setup Complete ===", out)
         self.assertIn("=== Packaging Complete ===", out)
 
+        # The model folder is new, so the packaging has just made the signing key.
+        # The script has to hand its public key on, or the server refuses the manifest.
+        made = re.search(r"Public key \(EPHEMERALML_MODEL_SIGNING_PUBKEY\): ([0-9a-f]{64})", out)
+        self.assertIsNotNone(made, out)
+        self.assertIn(f"Signing pubkey: {made.group(1)}", out)
+
         self.assertEqual(state["keys"][DEFAULT_KEY], [[DECRYPT_ROLE, IMAGE_MEMBER]], out)
         self.assertEqual(state["keys"][E2E_KEY], [[DECRYPT_ROLE, POOL_WIDE]], out)
 
