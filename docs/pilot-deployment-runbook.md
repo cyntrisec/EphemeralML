@@ -1,7 +1,7 @@
 # Cyntrisec Pilot Deployment Runbook
 
 This is the canonical customer-facing AWS BYOC runbook for the Cluster A
-`v1.7` template distribution.
+`v1.7` release and its worker template `v1.7.1`.
 
 This runbook validates the AWS worker stack after the Cluster A release
 artifacts have been published and the signed worker template has been uploaded
@@ -25,8 +25,11 @@ Download the versioned worker template and verify it before opening the
 CloudFormation launch URL. This validates the template itself, not only the OCI
 artifacts that the template later pulls during instance boot.
 
+The template is `v1.7.1`, an update of the template alone. The images and the
+enclave measurements are those of `v1.7`, so `ReleaseTag` stays `v1.7`.
+
 ```bash
-TEMPLATE_BASE=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7
+TEMPLATE_BASE=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7.1
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml"
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml.sha256"
 curl -fsSLO "$TEMPLATE_BASE/worker.yaml.cosign.bundle"
@@ -59,7 +62,7 @@ the batch E2E command and the cleanup steps below.
    URL, or build a Quick Create link with the values below. (The website has no
    Deploy to AWS button.)
 2. Use these values:
-   - `templateURL=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7/worker.yaml`
+   - `templateURL=https://s3.us-east-1.amazonaws.com/cyntrisec-public-templates-us-east-1/aws/v1.7.1/worker.yaml`
    - `param_ReleaseTag=v1.7` or the template default `ReleaseTag=v1.7`
    - `param_EnclaveImageSha384=<from enclave-measurements.json>`
    - `param_EnclavePcr1Sha384=<from enclave-measurements.json>`
@@ -293,7 +296,9 @@ design it does **not** remove what holds your evidence:
   receipt bundle, in all object versions;
 - the access policy of that bucket: it refuses requests without TLS and uploads
   that are not encrypted with the evidence key, and it is what lets the
-  principal named in `EvidenceReaderPrincipalArn` list and read the bundles;
+  principal named in `EvidenceReaderPrincipalArn` list and read the bundles
+  (a stack made from the `v1.7` template or an earlier one deletes it, see
+  below);
 - the evidence key and the model key in KMS;
 - the three log groups (empty in this release).
 
@@ -306,6 +311,32 @@ aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
   --query "StackResources[?ResourceType=='AWS::S3::Bucket' || ResourceType=='AWS::KMS::Key' || ResourceType=='AWS::Logs::LogGroup'].[ResourceType,PhysicalResourceId]" \
   --output text | tee "retained-${STACK_NAME}.txt"
 ```
+
+A stack made from the `v1.7` template or an earlier one deletes the access
+policy of the evidence bucket together with the stack. The bucket and the
+bundles stay, but the principal named in `EvidenceReaderPrincipalArn` loses the
+access that the policy gave, and the rules that refuse requests without TLS and
+uploads that are not encrypted with the evidence key are gone. For such a
+stack, save the policy now and put it back after the stack is deleted:
+
+```bash
+EVIDENCE_BUCKET=<the AWS::S3::Bucket name from retained-<stack-name>.txt>
+aws s3api get-bucket-policy --bucket "$EVIDENCE_BUCKET" --query Policy --output text \
+  > "bucket-policy-${STACK_NAME}.json"
+# after the stack is deleted:
+aws s3api put-bucket-policy --bucket "$EVIDENCE_BUCKET" \
+  --policy "file://bucket-policy-${STACK_NAME}.json"
+```
+
+If you do not know which template the stack was made from, save the policy
+anyway: putting back a policy that is still there changes nothing.
+
+The other way is to update the stack to the `v1.7.1` template before you delete
+it; the policy is then kept like the bucket. An update can also replace the
+worker machine, because the template takes Amazon's latest Amazon Linux image
+and CloudFormation reads that value again at every update. The update was tried
+on a stack that had just been made from the `v1.7` template: the worker machine
+stayed and requests kept flowing. It was not tried on an older stack.
 
 Then stop the local proxy and delete the stack:
 
