@@ -180,7 +180,7 @@ else
     ui_info "Fix one of these:"
     ui_bullet "export GCP_WIP_AUDIENCE=\"//iam.googleapis.com/projects/.../locations/global/workloadIdentityPools/.../providers/...\""
     ui_bullet "or set EPHEMERALML_GCP_WIP_AUDIENCE in .env.gcp"
-    ui_bullet "or rerun: bash scripts/gcp/setup_kms.sh ${PROJECT} ${ZONE%-*} --allow-broad-binding"
+    ui_bullet "or read the provider name from the project and put //iam.googleapis.com/ in front of it: gcloud iam workload-identity-pools providers describe ephemeralml-tdx --workload-identity-pool=ephemeralml-pool --location=global --project=${PROJECT} --format='value(name)'"
     ui_bullet "or pass --allow-unpinned-audience for development only"
     exit 1
 fi

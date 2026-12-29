@@ -40,6 +40,8 @@ This builds everything in mock mode, loads MiniLM-L6-v2 (22.7M params), runs inf
 
 ## Advanced: GCP GPU Deployment
 
+Run this inside a clone of the repository. The `ephemeralml gcp` commands run the project's scripts, and some of those build the container image and the tools from the sources. The programs of a release archive alone are not enough for them: outside a clone they stop and say so.
+
 ```bash
 # Via CLI (recommended):
 ephemeralml gcp e2e --project your-project
@@ -50,6 +52,8 @@ bash scripts/gcp/mvp_gpu_e2e.sh --project $EPHEMERALML_GCP_PROJECT
 ```
 
 This is an advanced multi-cloud validation path, not the current AWS BYOC pilot. It runs the complete 10-step golden path: KMS setup, model packaging, GPU deployment (a3-highgpu-1g + H100 CC), inference, receipt verification, compliance bundle, negative tests, and teardown. Add `--cpu-only` for c3-standard-4 (no GPU).
+
+The run has its own KMS key (`model-dek-e2e`) and its own model path (`models/e2e-minilm`). That key is open to every container image that passes the provider condition, because the image is built during the run. That is acceptable for the public test model, which the run packages by default; do not point the run at a model that has to stay private (`--model-dir`). Who may use the default key `model-dek` is not changed. The run does replace the instance that `deploy` manages (`ephemeralml-gpu`, or `ephemeralml-cvm` with `--cpu-only`) and deletes it at the end.
 
 GPU note: the AIR receipt path verifies the EphemeralML/TDX/Confidential Space evidence. NVIDIA NRAS/vendor appraisement for tested GCP A3 evidence is a separate chain and is not implied by a green AIR receipt.
 
@@ -147,21 +151,33 @@ bash scripts/cargo-local.sh run --release --features mock --bin ephemeralml -- \
 
 ### Deploy with KMS-Gated Model (Recommended)
 
+The model key is released to one container image, named by its digest, so the
+image has to exist before the key is set up. Step 2 builds and pushes it.
+
 **Via CLI (recommended):**
 ```bash
 # 1. Initialize config + setup infrastructure
 ephemeralml gcp init --project my-project
 ephemeralml gcp setup --project my-project
-ephemeralml gcp setup-kms --project my-project --allow-broad-binding
+
+# 2. Build and push the container image, then read its digest.
+#    This first start runs the built-in test model and needs no key.
+ephemeralml gcp deploy --model-source local --tag v1
+IMAGE_DIGEST="$(gcloud artifacts docker images describe \
+    us-docker.pkg.dev/my-project/ephemeralml/enclave:v1 \
+    --format='value(image_summary.digest)')"
+
+# 3. Key, identity pool and bucket: decrypt only for that image
+ephemeralml gcp setup-kms --project my-project --image-digest "$IMAGE_DIGEST"
 # ^ Auto-persists KMS_KEY, WIP_AUDIENCE, BUCKET to .env.gcp
 
-# 2. Package model (encrypts, signs manifest, uploads to GCS)
+# 4. Package model (encrypts, signs manifest, uploads to GCS)
 #    The --model-id here flows into the signed manifest and into inference receipts.
 ephemeralml gcp package-model --model-dir test_assets/minilm \
     --model-id minilm-l6-v2 --model-version v1.0.0
 
-# 3. Deploy to Confidential Space (KMS/WIP values loaded from .env.gcp)
-ephemeralml gcp deploy \
+# 5. Start the same image with the KMS-gated model (KMS/WIP values loaded from .env.gcp)
+ephemeralml gcp deploy --skip-build --tag v1 \
     --model-source gcs-kms \
     --model-hash "$EXPECTED_MODEL_HASH"
 ```
@@ -170,13 +186,18 @@ ephemeralml gcp deploy \
 ```bash
 bash scripts/init_gcp.sh
 bash scripts/gcp/setup.sh
-bash scripts/gcp/setup_kms.sh
+bash scripts/gcp/deploy.sh --model-source local --tag v1
+IMAGE_DIGEST="$(gcloud artifacts docker images describe \
+    us-docker.pkg.dev/my-project/ephemeralml/enclave:v1 \
+    --format='value(image_summary.digest)')"
+bash scripts/gcp/setup_kms.sh my-project us-central1 "$IMAGE_DIGEST"
+# Run the three "export GCP_..." lines that setup_kms.sh prints at the end.
 bash scripts/gcp/package_model.sh test_assets/minilm models/minilm \
     --model-id minilm-l6-v2 --version v1.0.0
-bash scripts/gcp/deploy.sh \
+bash scripts/gcp/deploy.sh --skip-build --tag v1 \
     --model-source gcs-kms \
-    --kms-key "$EPHEMERALML_GCP_KMS_KEY" \
-    --wip-audience "$EPHEMERALML_GCP_WIP_AUDIENCE" \
+    --kms-key "$GCP_KMS_KEY" \
+    --wip-audience "$GCP_WIP_AUDIENCE" \
     --model-hash "$EXPECTED_MODEL_HASH"
 ```
 

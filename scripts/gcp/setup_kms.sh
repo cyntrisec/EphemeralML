@@ -16,13 +16,20 @@
 #   - Data Access (DATA_READ) audit logs for Cloud KMS in the project, so that
 #     decrypt calls are recorded. Google keeps them off by default.
 #   - GCS bucket for encrypted models
-# Then it checks the resulting state and exits non-zero if a check fails.
+# Then it reads the resulting state back (the provider's condition, issuer,
+# allowed audiences and attribute mapping, the decrypt bindings of the key, the
+# audit logs) and exits non-zero if a check fails.
 #
 # Usage:
-#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] (IMAGE_DIGEST | --allow-broad-binding)
+#   bash scripts/gcp/setup_kms.sh [PROJECT_ID] [REGION] (IMAGE_DIGEST | --allow-broad-binding) [--key NAME]
 #
 # Defaults: PROJECT_ID=$EPHEMERALML_GCP_PROJECT, $GOOGLE_CLOUD_PROJECT or "ephemeralml";
 # REGION="us-central1".
+#
+# --key NAME sets up another key of the same keyring instead of the default
+# "model-dek"; the decrypt permission is then granted on that key only. The
+# end-to-end scripts use it for their own test key, so that a test run does not
+# change who may use the default key.
 #
 # Re-running on an existing project migrates it: the existing provider gets the
 # condition, and, when IMAGE_DIGEST is given, the pool-wide decrypt binding left
@@ -64,10 +71,30 @@ else
     echo "       For development, pass --allow-broad-binding instead of a digest." >&2
     exit 1
 fi
+KEY="model-dek"
+shift "$(( $# < 3 ? $# : 3 ))"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --key)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --key needs a key name." >&2
+                exit 1
+            fi
+            KEY="$2"
+            shift 2 ;;
+        *)
+            echo "ERROR: unexpected argument '$1'." >&2
+            echo "       Usage: bash scripts/gcp/setup_kms.sh PROJECT REGION (sha256:DIGEST | --allow-broad-binding) [--key NAME]" >&2
+            exit 1 ;;
+    esac
+done
+if [[ ! "${KEY}" =~ ^[A-Za-z0-9_-]{1,63}$ ]]; then
+    echo "ERROR: --key must be 1 to 63 letters, digits, '_' or '-', got '${KEY}'." >&2
+    exit 1
+fi
 SKIP_AUDIT_LOG_SETUP="${EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP:-false}"
 
 KEYRING="ephemeralml"
-KEY="model-dek"
 POOL="ephemeralml-pool"
 PROVIDER="ephemeralml-tdx"
 BUCKET="ephemeralml-models-${PROJECT}"
@@ -270,14 +297,54 @@ ok()   { echo "  OK    $*"; }
 bad()  { echo "  FAIL  $*"; FAILED=1; }
 warn() { echo "  WARN  $*"; }
 
-ACTUAL_CONDITION="$(gc iam workload-identity-pools providers describe "${PROVIDER}" \
+# Everything step 3 wrote is read back and compared, not only the condition: a
+# provider that also lists another audience, trusts another issuer or takes the
+# image digest from another claim would release the key to tokens that this
+# setup does not mean. The audiences are compared as a whole list.
+gc iam workload-identity-pools providers describe "${PROVIDER}" \
     --project="${PROJECT}" --location=global --workload-identity-pool="${POOL}" \
-    --format='value(attributeCondition)')"
-if [[ "${ACTUAL_CONDITION}" == "${ATTRIBUTE_CONDITION}" ]]; then
-    ok "provider accepts only the production Confidential Space image without debug, on an Intel TDX machine, in ${PROJECT}"
-else
-    bad "provider condition is '${ACTUAL_CONDITION}', expected '${ATTRIBUTE_CONDITION}'"
-fi
+    --format=json > "${POLICY_DIR}/provider.json"
+PROVIDER_REPORT="$(python3 - "${POLICY_DIR}/provider.json" "${ATTRIBUTE_CONDITION}" \
+    "${ISSUER}" "${WIP_AUDIENCE}" "${ATTRIBUTE_MAPPING}" "${PROJECT}" <<'PY'
+import json, sys
+path, condition, issuer, audience, mapping, project = sys.argv[1:7]
+provider = json.load(open(path))
+oidc = provider.get("oidc") or {}
+
+def report(same, good, wrong):
+    print(("OK\t" + good) if same else ("FAIL\t" + wrong))
+
+actual = provider.get("attributeCondition") or ""
+report(actual == condition,
+       "provider accepts only the production Confidential Space image without debug, "
+       f"on an Intel TDX machine, in {project}",
+       f"provider condition is '{actual}', expected '{condition}'")
+
+actual = oidc.get("issuerUri") or ""
+report(actual == issuer,
+       f"provider trusts tokens of {issuer} only",
+       f"provider issuer is '{actual}', expected '{issuer}'")
+
+actual = sorted(oidc.get("allowedAudiences") or [])
+report(actual == [audience],
+       "provider accepts the pool audience and no other",
+       f"provider allowed audiences are {json.dumps(actual)}, expected {json.dumps([audience])}")
+
+expected = dict(item.split("=", 1) for item in mapping.split(","))
+actual = provider.get("attributeMapping") or {}
+report(actual == expected,
+       "provider maps the subject, the image digest and the GPU mode from the expected claims",
+       f"provider attribute mapping is {json.dumps(actual, sort_keys=True)}, "
+       f"expected {json.dumps(expected, sort_keys=True)}")
+PY
+)"
+while IFS=$'\t' read -r verdict text; do
+    case "${verdict}" in
+        OK)   ok "${text}" ;;
+        FAIL) bad "${text}" ;;
+        *)    bad "the provider check gave no result (${verdict:-nothing})" ;;
+    esac
+done <<< "${PROVIDER_REPORT}"
 
 MEMBERS="$(decrypt_members)"
 if [[ -n "${IMAGE_DIGEST}" ]]; then
@@ -296,11 +363,15 @@ elif grep -Fxq "${POOL_WIDE_MEMBER}" <<< "${MEMBERS}"; then
 else
     bad "pool-wide decrypt binding not found"
 fi
+# A digest given earlier keeps its permission, so that two versions of the image
+# can run side by side during a change-over. Nothing is taken away here: which
+# of the other entries are still wanted is for the operator to say.
 while IFS= read -r member; do
     [[ -z "${member}" || "${member}" == "${POOL_WIDE_MEMBER}" ]] && continue
     [[ -n "${IMAGE_DIGEST}" && "${member}" == "${IMAGE_MEMBER}" ]] && continue
     if [[ "${member}" == "${POOL_PRINCIPALS}/attribute.image_digest/"* ]]; then
         warn "decrypt also granted to another container image: ${member#"${POOL_PRINCIPALS}/attribute.image_digest/"}"
+        echo "        to take it away: gcloud kms keys remove-iam-policy-binding ${KEY} --project=${PROJECT} --location=${REGION} --keyring=${KEYRING} --role=${DECRYPT_ROLE} --member='${member}'"
     else
         warn "decrypt also granted outside the attested pool: ${member}"
     fi

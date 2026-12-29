@@ -54,6 +54,35 @@ else
     fi
 fi
 
+# What decides who may read the evidence has to live as long as the evidence.
+# The bucket and its key are kept when the stack is deleted. A bucket policy
+# without DeletionPolicy: Retain is deleted with the stack: the reader named at
+# install time can then no longer list or read the bundles, and the Deny rules
+# (TLS only, the evidence key only) are gone from a bucket that still holds data.
+resource_block() {
+    awk -v name="$1" '
+        $0 ~ "^  " name ":[[:space:]]*$" { inside = 1; print; next }
+        inside && /^  [A-Za-z0-9]+:[[:space:]]*$/ { exit }
+        inside && /^[A-Za-z]/ { exit }
+        inside { print }
+    ' "$TEMPLATE"
+}
+
+for resource in EvidenceBucket EvidenceKey EvidenceBucketPolicy; do
+    block="$(resource_block "$resource")"
+    if [[ -z "$block" ]]; then
+        fail "resource $resource not found"
+        continue
+    fi
+    for attribute in DeletionPolicy UpdateReplacePolicy; do
+        if grep -Eq "^    ${attribute}:[[:space:]]+Retain[[:space:]]*$" <<<"$block"; then
+            pass "$resource is kept when the stack is deleted or the resource is replaced ($attribute)"
+        else
+            fail "$resource has no '$attribute: Retain': it goes with the stack while the evidence stays"
+        fi
+    done
+done
+
 if [[ "$FAIL" -gt 0 ]]; then
     echo "worker template: $FAIL check(s) failed"
     exit 1

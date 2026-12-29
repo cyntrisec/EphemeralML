@@ -157,27 +157,29 @@ pub fn cmd_setup(ui: &mut Ui, flags: GcpFlags) -> Result<()> {
     result
 }
 
-/// Build positional args for setup_kms.sh: PROJECT REGION [DIGEST|--allow-broad-binding].
+/// Build positional args for setup_kms.sh: PROJECT REGION (DIGEST|--allow-broad-binding).
 ///
-/// Returns `Err` if neither `--image-digest` nor `--allow-broad-binding` is set.
+/// Returns `Err` unless exactly one of `--image-digest` and `--allow-broad-binding`
+/// is set. With both, neither wins: the broad binding would open the key to every
+/// container image while the caller also asked for one image.
 pub(crate) fn build_setup_kms_args(config: &GcpConfig) -> Result<Vec<String>> {
     use anyhow::bail;
 
-    if !config.allow_broad_binding && config.image_digest.is_none() {
-        bail!(
+    let mode = match (&config.image_digest, config.allow_broad_binding) {
+        (Some(digest), false) => digest.clone(),
+        (None, true) => "--allow-broad-binding".to_string(),
+        (Some(_), true) => bail!(
+            "setup-kms takes either --image-digest <sha256:DIGEST> or --allow-broad-binding, not both.\n\
+             --allow-broad-binding opens the key to every container image, so the digest would have no effect."
+        ),
+        (None, false) => bail!(
             "setup-kms requires either --image-digest <sha256:DIGEST> or --allow-broad-binding.\n\
              Production: ephemeralml gcp setup-kms --image-digest sha256:abc123...\n\
              Development: ephemeralml gcp setup-kms --allow-broad-binding"
-        );
-    }
+        ),
+    };
 
-    let mut args: Vec<String> = vec![config.project.clone(), config.region.clone()];
-    if config.allow_broad_binding {
-        args.push("--allow-broad-binding".to_string());
-    } else if let Some(ref digest) = config.image_digest {
-        args.push(digest.clone());
-    }
-    Ok(args)
+    Ok(vec![config.project.clone(), config.region.clone(), mode])
 }
 
 /// Derive KMS output values from config + gcloud project number.

@@ -132,6 +132,15 @@ jobs:
 
           tar czf "${DIST}.tar.gz" "${DIST}"
 
+      # The archive is what a user gets. Unpack it into an empty directory and
+      # run the programs there, away from the checkout. One platform that the
+      # runner can execute is enough: what is checked does not depend on it.
+      - name: Check the release archive in a clean directory
+        if: matrix.name == 'linux-amd64'
+        run: |
+          TAG="${GITHUB_REF_NAME//\//-}"
+          bash scripts/check_release_archive.sh "ephemeralml-${TAG}-${{ matrix.name }}.tar.gz"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:

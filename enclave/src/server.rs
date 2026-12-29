@@ -737,6 +737,13 @@ fn handle_direct_request<A: crate::AttestationProvider>(
 /// or load-balancer probes) are tolerated, however many there are. Once a real
 /// orchestrator connection completes the handshake, proceeds to the data phase.
 /// The control port goes on answering health checks until the stage ends.
+///
+/// The data_in port has a waiting line of its own from the start. Connections
+/// that come and go there before the data phase, and after it has begun, do
+/// not reach the stage. Of those that have sent something and are still
+/// connected it takes one after the other until one completes the handshake
+/// of the upstream data link; the others are turned away the way malformed
+/// control connections are.
 pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     executor: E,
     config: StageConfig,
@@ -762,6 +769,12 @@ pub async fn run_stage_tcp<E: StageExecutor + 'static>(
     // transport/IO errors move on to the next connection; protocol/stage
     // errors propagate immediately.
     let mut orchestrators = ClientQueue::new(ctrl_listener);
+    // Nobody takes connections from the data port until the data phase, and
+    // the port is as open to health checks and probes as the control port.
+    // Without a line of its own, the first of them that came and went in the
+    // meantime would be taken for the upstream stage, and the stage would end
+    // on its failed handshake.
+    let mut upstreams = ClientQueue::new(din_listener);
     let control_result = loop {
         let (ctrl_stream, ctrl_peer) = orchestrators.next().await.map_err(PipelineError::Io)?;
         match runtime
@@ -776,20 +789,40 @@ pub async fn run_stage_tcp<E: StageExecutor + 'static>(
         }
     };
 
-    // Data phase: accept data_in and connect data_out concurrently.
-    let (din_stream, dout_stream) = tokio::try_join!(
+    // Data phase: establish the upstream data link and connect data_out
+    // concurrently. The line has already set TCP_NODELAY on the connections.
+    //
+    // A connection that is not the upstream stage fails the handshake. That
+    // must not end the stage: the control channel is established and the
+    // orchestrator is waiting. So the same rule as on the control port
+    // applies: transport/IO errors move on to the next connection, other
+    // errors propagate.
+    let (data_in, dout_stream) = tokio::try_join!(
         async {
-            let (stream, _peer) = din_listener.accept().await.map_err(PipelineError::Io)?;
-            stream.set_nodelay(true).ok();
-            Ok(stream)
+            loop {
+                let (din_stream, din_peer) = upstreams.next().await.map_err(PipelineError::Io)?;
+                match runtime
+                    .establish_data_in(din_stream, provider, verifier)
+                    .await
+                {
+                    Ok(data_in) => break Ok(data_in),
+                    Err(e @ PipelineError::Transport(_) | e @ PipelineError::Io(_)) => {
+                        eprintln!(
+                            "[server] Malformed connection from {} on the data port: {}",
+                            din_peer, e
+                        );
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
         },
         confidential_ml_pipeline::tcp::connect_tcp_retry(data_out_addr, &retry_policy),
     )?;
 
     runtime
-        .run_data_phase(
+        .run_data_phase_established(
             control_result.control,
-            din_stream,
+            data_in,
             dout_stream,
             provider,
             verifier,

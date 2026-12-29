@@ -107,7 +107,7 @@ pub struct SetupKmsArgs {
     pub shared: SharedArgs,
 
     /// Container image digest for WIP binding (e.g. sha256:abc123...)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "allow_broad_binding")]
     pub image_digest: Option<String>,
 
     /// Allow broad WIP binding (dev only, no image restriction)

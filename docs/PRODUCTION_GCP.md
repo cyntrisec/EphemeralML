@@ -11,6 +11,10 @@ on GCP Confidential Space with KMS-gated model decryption and verifiable receipt
 - Rust toolchain (`rustup`, stable channel)
 - `python3` with `cryptography` package (`pip3 install cryptography`)
 - `jq` installed
+- A clone of this repository. The `ephemeralml gcp` commands run the project's
+  scripts, and some of those build the container image and the tools from the
+  sources. The programs of a release archive alone are not enough for them:
+  outside a clone they stop and say so.
 
 ## Architecture
 
@@ -92,10 +96,30 @@ ephemeralml gcp setup-kms --project my-project --allow-broad-binding
 
 # Script fallback:
 # bash scripts/gcp/setup_kms.sh PROJECT REGION sha256:YOUR_DIGEST
+# The script also takes --key NAME after these three arguments: it then sets up
+# that key of the same key ring instead of the default "model-dek".
 ```
 
-One of `--image-digest` or `--allow-broad-binding` is required. The CLI validates this
-before invoking the script, and the script rejects a digest that is not `sha256:<64 hex>`.
+Exactly one of `--image-digest` and `--allow-broad-binding` is required; the CLI refuses
+both together. The CLI validates this before invoking the script, and the script rejects
+a digest that is not `sha256:<64 hex>`.
+
+**Where the digest comes from.** `YOUR_DIGEST` is the digest of the container image that
+the workload runs. `deploy` builds the image and pushes it to Artifact Registry under the
+tag given with `--tag` (default: the short Git commit hash). After a push the digest is
+read with:
+
+```bash
+gcloud artifacts docker images describe \
+    us-docker.pkg.dev/my-project/ephemeralml/enclave:TAG \
+    --format='value(image_summary.digest)'
+```
+
+On a first setup the image does not exist yet. Build and push it by deploying once with
+the built-in test model, which needs no key (`ephemeralml gcp deploy --model-source local
+--tag v1`), read the digest, run this step with it, and in Step 6 start the same image with
+`--skip-build --tag v1`. An image that is built again may have another digest; the key is
+not released to it until this step is repeated with the new digest.
 
 Creates or updates:
 - Cloud KMS key ring and crypto key
@@ -133,11 +157,21 @@ Creates or updates:
   them off by default; without them decrypt calls are not recorded anywhere. Set
   `EPHEMERALML_SKIP_KMS_AUDIT_LOG_SETUP=true` if audit logging is managed centrally.
 
-The script ends with a check of the resulting state (provider condition, decrypt
-bindings, audit logs) and exits non-zero if it does not match. Other principals that
-hold the role `roles/cloudkms.cryptoKeyDecrypter` on this key are reported as
-warnings. The check does not see other roles that allow decryption, nor grants made
-on the key ring or the project; review those in the project's IAM policy.
+The script ends with a check of the resulting state and exits non-zero if it does not
+match. It reads the provider back and compares the condition, the issuer, the attribute
+mapping and the whole list of allowed audiences with what it set; a provider that
+accepts a second audience fails the check. It also checks the decrypt bindings and the
+audit logs. Other principals that hold the role `roles/cloudkms.cryptoKeyDecrypter` on
+this key are reported as warnings. The check does not see other roles that allow
+decryption, nor grants made on the key ring or the project; review those in the
+project's IAM policy.
+
+**Replacing the image.** Running this step with the digest of a new image adds that
+image. The image set up before keeps its permission, so that both can run during a
+change-over, and nothing takes it away by itself. The closing check lists every other
+image that still holds the permission as a warning, each with the `gcloud kms keys
+remove-iam-policy-binding` command that removes it. Run that command for an image that
+should no longer get the key.
 
 **Upgrading an existing setup.** Re-running the script applies the condition to the
 existing provider and, when a digest is given, removes the pool-wide decrypt binding
@@ -146,6 +180,15 @@ the IAM condition `attribute.image_digest == '<digest>'`; Cloud IAM rejects that
 expression and the error was suppressed, so those setups have no image pin and grant
 decrypt to the whole pool. Re-run with the image digest (`--image-digest` in the CLI, the
 third argument of the script) to fix them.
+
+**End-to-end test runs.** `ephemeralml gcp e2e` (`scripts/gcp/mvp_gpu_e2e.sh`) and
+`scripts/gcp/e2e_kms_test.sh` build their own image during the run, so they use the broad
+binding. They set it on a key of their own, `model-dek-e2e`, and package the test model
+under `models/e2e-minilm`; the decrypt permission on `model-dek` is not changed. Up to
+version 0.3.0 these scripts used `model-dek` itself and left the pool-wide binding on it.
+If one of them ran in the project, re-run this step with the image digest: that removes
+the pool-wide binding. A test run replaces the instance that `deploy` manages and deletes
+it at the end.
 
 **GPU workloads.** The production Confidential Space image on a GPU machine
 (`confidential-space` on `a3-highgpu-1g`) meets the condition: on 2026-12-23 its token
@@ -188,7 +231,11 @@ default. This ensures receipts are auditable against the signed manifest.
 
 If you ran `setup-kms` via the CLI, `EPHEMERALML_GCP_KMS_KEY` and
 `EPHEMERALML_GCP_WIP_AUDIENCE` are already in `.env.gcp` (auto-chained).
-You only need to supply the model hash:
+You only need to supply the model hash.
+
+`deploy` builds and pushes the image again unless `--skip-build` is given. When the key
+is pinned to an image digest (Step 4), start the image that has that digest: add
+`--skip-build --tag TAG` with the tag whose digest you read in Step 4.
 
 ```bash
 ephemeralml gcp deploy \

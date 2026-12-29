@@ -336,20 +336,53 @@ pub fn update_env_file(path: &Path, updates: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-/// Find the project root directory by searching for Cargo.toml upward from the current dir.
+/// Find the project root: the first directory, from the current one upward,
+/// that has `Cargo.toml` and `scripts/`.
+///
+/// The `gcp` commands run the project's scripts, and some of those build the
+/// container image and the tools from the sources. So the commands need a
+/// clone of the repository. A release archive has the programs and a few of
+/// the scripts, not the sources; run from the unpacked archive, the commands
+/// stop here and the error says why.
 pub fn find_project_dir() -> Result<PathBuf> {
-    let mut dir = std::env::current_dir()?;
+    find_project_dir_from(&std::env::current_dir()?)
+}
+
+fn find_project_dir_from(start: &Path) -> Result<PathBuf> {
+    let mut dir = start.to_path_buf();
+    // The first directory that has the project's GCP scripts but not its
+    // sources: that is how a release archive looks when it is unpacked.
+    let mut archive: Option<PathBuf> = None;
     loop {
         if dir.join("Cargo.toml").exists() && dir.join("scripts").exists() {
             return Ok(dir);
         }
+        if archive.is_none() && dir.join("scripts").join("gcp").is_dir() {
+            archive = Some(dir.clone());
+        }
         if !dir.pop() {
-            bail!(
-                "Could not find EphemeralML project root (looked for Cargo.toml + scripts/). \
-                 Run from within the project directory."
-            );
+            break;
         }
     }
+
+    let found = match archive {
+        Some(dir) => format!(
+            "{} has the project's scripts but not its sources; \
+             it looks like an unpacked release archive.",
+            dir.display()
+        ),
+        None => "Looked for a directory with Cargo.toml and scripts/, \
+                 from the current directory upward."
+            .to_string(),
+    };
+    bail!(
+        "Could not find EphemeralML project root. {found}\n  \
+         The gcp commands run the project's scripts, and some of those build the \
+         container image and the tools from the sources.\n  \
+         Run them inside a clone of the repository at this version:\n    \
+         git clone --branch v{version} https://github.com/cyntrisec/EphemeralML && cd EphemeralML",
+        version = env!("CARGO_PKG_VERSION"),
+    );
 }
 
 #[cfg(test)]
@@ -536,5 +569,72 @@ mod tests {
         assert_eq!(config.zone, "us-central1-a");
         assert_eq!(config.region, "us-central1");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn project_dir_is_found_from_a_directory_below_it() {
+        let root = temp_dir();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        std::fs::create_dir_all(root.join("scripts").join("gcp")).unwrap();
+        let below = root.join("docs").join("deep");
+        std::fs::create_dir_all(&below).unwrap();
+
+        assert_eq!(find_project_dir_from(&below).unwrap(), root);
+        assert_eq!(find_project_dir_from(&root).unwrap(), root);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A release archive has `bin/` and `scripts/gcp/` and no sources.
+    #[test]
+    fn an_unpacked_release_archive_is_named_in_the_error() {
+        let root = temp_dir();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("scripts").join("gcp")).unwrap();
+
+        for start in [root.clone(), root.join("bin")] {
+            let error = find_project_dir_from(&start).unwrap_err().to_string();
+            assert!(
+                error.starts_with("Could not find EphemeralML project root."),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!(
+                    "{} has the project's scripts but not its sources",
+                    root.display()
+                )),
+                "{error}"
+            );
+            assert!(error.contains("clone of the repository"), "{error}");
+            assert!(
+                error.contains(concat!(
+                    "git clone --branch v",
+                    env!("CARGO_PKG_VERSION"),
+                    " https://github.com/cyntrisec/EphemeralML"
+                )),
+                "{error}"
+            );
+        }
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_directory_that_is_no_project_gets_the_plain_error() {
+        let root = temp_dir();
+
+        let error = find_project_dir_from(&root).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Could not find EphemeralML project root."),
+            "{error}"
+        );
+        assert!(
+            error.contains("Looked for a directory with Cargo.toml and scripts/"),
+            "{error}"
+        );
+        assert!(!error.contains("release archive"), "{error}");
+        assert!(error.contains("clone of the repository"), "{error}");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
