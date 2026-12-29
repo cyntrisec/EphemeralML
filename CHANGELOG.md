@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Changed
-- **AWS worker template `v1.7.1`**: the worker template with the bucket policy change of 0.3.1 is published as `v1.7.1`, and the runbook and the README name it. The images and the enclave measurements stay those of `v1.7`, so `ReleaseTag` stays `v1.7`; the changes of 0.3.1 to the gateway and to the stage server are in the sources and in the release archives, not in those images. A stack made from the `v1.7` template or an earlier one deletes the bucket policy with the stack; the runbook says how to save the policy and put it back, or to update the stack first.
+- **AWS worker template `v1.7.1`**: the worker template with the bucket policy change of 0.3.1 is published as `v1.7.1`, and the runbook and the README name it. The images and the enclave measurements stay those of `v1.7`, so `ReleaseTag` stays `v1.7`; the changes of 0.3.1 to the gateway and to the stage server are in the sources, not in those images. A stack made from the `v1.7` template or an earlier one deletes the bucket policy with the stack; the runbook says how to save the policy and put it back, or to update the stack first.
 
 ## [0.3.1] - 2026-12-29
 
